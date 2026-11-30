@@ -106,6 +106,19 @@ class RecordConverter {
 
   private Object convertValue(
       Object value, Type type, int fieldId, SchemaUpdate.Consumer schemaUpdateConsumer) {
+    return convertValue(value, type, fieldId, null, schemaUpdateConsumer);
+  }
+
+  /**
+   * @param connectSchema the Connect schema of the value when the record has one, otherwise null.
+   *     Only used to interpret Debezium temporal values written to date/timestamp columns.
+   */
+  private Object convertValue(
+      Object value,
+      Type type,
+      int fieldId,
+      org.apache.kafka.connect.data.Schema connectSchema,
+      SchemaUpdate.Consumer schemaUpdateConsumer) {
     if (value == null) {
       return null;
     }
@@ -113,9 +126,9 @@ class RecordConverter {
       case STRUCT:
         return convertStructValue(value, type.asStructType(), fieldId, schemaUpdateConsumer);
       case LIST:
-        return convertListValue(value, type.asListType(), schemaUpdateConsumer);
+        return convertListValue(value, type.asListType(), connectSchema, schemaUpdateConsumer);
       case MAP:
-        return convertMapValue(value, type.asMapType(), schemaUpdateConsumer);
+        return convertMapValue(value, type.asMapType(), connectSchema, schemaUpdateConsumer);
       case INTEGER:
         return convertInt(value);
       case LONG:
@@ -137,11 +150,11 @@ class RecordConverter {
       case FIXED:
         return ByteBuffers.toByteArray(convertBase64Binary(value));
       case DATE:
-        return convertDateValue(value);
+        return convertDateValue(value, connectSchema);
       case TIME:
         return convertTimeValue(value);
       case TIMESTAMP:
-        return convertTimestampValue(value, (TimestampType) type);
+        return convertTimestampValue(value, (TimestampType) type, connectSchema);
     }
     throw new UnsupportedOperationException("Unsupported type: " + type.typeId());
   }
@@ -245,6 +258,7 @@ class RecordConverter {
                           struct.get(recordField),
                           tableField.type(),
                           tableField.fieldId(),
+                          recordField.schema(),
                           schemaUpdateConsumer));
                 }
               }
@@ -281,30 +295,49 @@ class RecordConverter {
   }
 
   protected List<Object> convertListValue(
-      Object value, ListType type, SchemaUpdate.Consumer schemaUpdateConsumer) {
+      Object value,
+      ListType type,
+      org.apache.kafka.connect.data.Schema connectSchema,
+      SchemaUpdate.Consumer schemaUpdateConsumer) {
     Preconditions.checkArgument(value instanceof List);
     List<?> list = (List<?>) value;
+    org.apache.kafka.connect.data.Schema elementSchema =
+        connectSchema != null
+                && connectSchema.type() == org.apache.kafka.connect.data.Schema.Type.ARRAY
+            ? connectSchema.valueSchema()
+            : null;
     return list.stream()
         .map(
             element -> {
               int fieldId = type.fields().get(0).fieldId();
-              return convertValue(element, type.elementType(), fieldId, schemaUpdateConsumer);
+              return convertValue(
+                  element, type.elementType(), fieldId, elementSchema, schemaUpdateConsumer);
             })
         .collect(Collectors.toList());
   }
 
   protected Map<Object, Object> convertMapValue(
-      Object value, MapType type, SchemaUpdate.Consumer schemaUpdateConsumer) {
+      Object value,
+      MapType type,
+      org.apache.kafka.connect.data.Schema connectSchema,
+      SchemaUpdate.Consumer schemaUpdateConsumer) {
     Preconditions.checkArgument(value instanceof Map);
     Map<?, ?> map = (Map<?, ?>) value;
+    boolean isConnectMap =
+        connectSchema != null
+            && connectSchema.type() == org.apache.kafka.connect.data.Schema.Type.MAP;
+    org.apache.kafka.connect.data.Schema keySchema =
+        isConnectMap ? connectSchema.keySchema() : null;
+    org.apache.kafka.connect.data.Schema valueSchema =
+        isConnectMap ? connectSchema.valueSchema() : null;
     Map<Object, Object> result = Maps.newHashMap();
     map.forEach(
         (k, v) -> {
           int keyFieldId = type.fields().get(0).fieldId();
           int valueFieldId = type.fields().get(1).fieldId();
           result.put(
-              convertValue(k, type.keyType(), keyFieldId, schemaUpdateConsumer),
-              convertValue(v, type.valueType(), valueFieldId, schemaUpdateConsumer));
+              convertValue(k, type.keyType(), keyFieldId, keySchema, schemaUpdateConsumer),
+              convertValue(v, type.valueType(), valueFieldId, valueSchema, schemaUpdateConsumer));
         });
     return result;
   }
@@ -425,6 +458,16 @@ class RecordConverter {
     throw new IllegalArgumentException("Cannot convert to binary: " + value.getClass().getName());
   }
 
+  private LocalDate convertDateValue(
+      Object value, org.apache.kafka.connect.data.Schema connectSchema) {
+    if (connectSchema != null
+        && DebeziumTemporal.DATE.equals(connectSchema.name())
+        && value instanceof Number) {
+      return DebeziumTemporal.toDate(((Number) value).longValue());
+    }
+    return convertDateValue(value);
+  }
+
   @SuppressWarnings("JavaUtilDate")
   protected LocalDate convertDateValue(Object value) {
     if (value instanceof Number) {
@@ -457,6 +500,21 @@ class RecordConverter {
     throw new ConnectException("Cannot convert time: " + value);
   }
 
+  private Temporal convertTimestampValue(
+      Object value, TimestampType type, org.apache.kafka.connect.data.Schema connectSchema) {
+    String schemaName = connectSchema == null ? null : connectSchema.name();
+    if (value instanceof Number && DebeziumTemporal.isIntegerTimestamp(schemaName)) {
+      long micros = DebeziumTemporal.toEpochMicros(schemaName, ((Number) value).longValue());
+      return type.shouldAdjustToUTC()
+          ? DateTimeUtil.timestamptzFromMicros(micros)
+          : DateTimeUtil.timestampFromMicros(micros);
+    } else if (value instanceof String && DebeziumTemporal.ZONED_TIMESTAMP.equals(schemaName)) {
+      OffsetDateTime ts = DebeziumTemporal.parseZonedTimestamp((String) value);
+      return type.shouldAdjustToUTC() ? ts : DebeziumTemporal.toUtcLocalDateTime(ts);
+    }
+    return convertTimestampValue(value, type);
+  }
+
   protected Temporal convertTimestampValue(Object value, TimestampType type) {
     if (type.shouldAdjustToUTC()) {
       return convertOffsetDateTime(value);
@@ -483,6 +541,10 @@ class RecordConverter {
   }
 
   private OffsetDateTime parseOffsetDateTime(String str) {
+    OffsetDateTime infinity = DebeziumTemporal.infinityOrNull(str);
+    if (infinity != null) {
+      return infinity;
+    }
     String tsStr = ensureTimestampFormat(str);
     try {
       return OFFSET_TIMESTAMP_FORMAT.parse(tsStr, OffsetDateTime::from);
@@ -511,6 +573,10 @@ class RecordConverter {
   }
 
   private LocalDateTime parseLocalDateTime(String str) {
+    OffsetDateTime infinity = DebeziumTemporal.infinityOrNull(str);
+    if (infinity != null) {
+      return infinity.toLocalDateTime();
+    }
     String tsStr = ensureTimestampFormat(str);
     try {
       return LocalDateTime.parse(tsStr, DateTimeFormatter.ISO_LOCAL_DATE_TIME);

@@ -181,4 +181,37 @@ public class TestIcebergSinkConfig {
     result = IcebergSinkConfig.checkClassName("org.apache.kafka.clients.producer.KafkaProducer");
     assertThat(result).isFalse();
   }
+
+  @Test
+  public void testDebeziumTemporalTypesFlagDefaultsOff() {
+    Map<String, String> props =
+        ImmutableMap.of(
+            "iceberg.catalog.type", "rest", "topics", "source-topic", "iceberg.tables", "db.t");
+    assertThat(new IcebergSinkConfig(props).debeziumTemporalTypesEnabled()).isFalse();
+
+    Map<String, String> enabled =
+        ImmutableMap.<String, String>builder()
+            .putAll(props)
+            .put("iceberg.tables.debezium-temporal-types-enabled", "true")
+            .build();
+    assertThat(new IcebergSinkConfig(enabled).debeziumTemporalTypesEnabled()).isTrue();
+  }
+
+  @Test
+  public void testPartitionByExplicitVsDefault() {
+    Map<String, String> props =
+        ImmutableMap.<String, String>builder()
+            .put("iceberg.catalog.type", "rest")
+            .put("topics", "source-topic")
+            .put("iceberg.tables", "db.a,db.b")
+            .put("iceberg.tables.default-partition-by", "day(ts)")
+            .put("iceberg.table.db.a.partition-by", "hour(ts), id")
+            .build();
+    IcebergSinkConfig config = new IcebergSinkConfig(props);
+
+    assertThat(config.tableConfig("db.a").partitionBy()).containsExactly("hour(ts)", "id");
+    assertThat(config.tableConfig("db.a").partitionByExplicit()).isTrue();
+    assertThat(config.tableConfig("db.b").partitionBy()).containsExactly("day(ts)");
+    assertThat(config.tableConfig("db.b").partitionByExplicit()).isFalse();
+  }
 }
