@@ -27,13 +27,24 @@ public class TableSinkConfig {
   private final List<String> idColumns;
   private final List<String> partitionBy;
   private final String commitBranch;
+  private final boolean partitionByExplicit;
 
   public TableSinkConfig(
       Pattern routeRegex, List<String> idColumns, List<String> partitionBy, String commitBranch) {
+    this(routeRegex, idColumns, partitionBy, commitBranch, false);
+  }
+
+  public TableSinkConfig(
+      Pattern routeRegex,
+      List<String> idColumns,
+      List<String> partitionBy,
+      String commitBranch,
+      boolean partitionByExplicit) {
     this.routeRegex = routeRegex;
     this.idColumns = idColumns;
     this.partitionBy = partitionBy;
     this.commitBranch = commitBranch;
+    this.partitionByExplicit = partitionByExplicit;
   }
 
   public Pattern routeRegex() {
@@ -50,5 +61,13 @@ public class TableSinkConfig {
 
   public String commitBranch() {
     return commitBranch;
+  }
+
+  /**
+   * True when the partition spec was set for this table with its own {@code partition-by} property,
+   * false when it came from {@code iceberg.tables.default-partition-by} (or is empty).
+   */
+  public boolean partitionByExplicit() {
+    return partitionByExplicit;
   }
 }

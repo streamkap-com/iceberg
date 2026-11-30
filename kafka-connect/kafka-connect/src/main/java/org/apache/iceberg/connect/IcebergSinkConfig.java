@@ -89,6 +89,8 @@ public class IcebergSinkConfig extends AbstractConfig {
       "iceberg.tables.schema-force-optional";
   private static final String TABLES_SCHEMA_CASE_INSENSITIVE_PROP =
       "iceberg.tables.schema-case-insensitive";
+  private static final String TABLES_DEBEZIUM_TEMPORAL_TYPES_ENABLED_PROP =
+      "iceberg.tables.debezium-temporal-types-enabled";
   private static final String CONTROL_TOPIC_PROP = "iceberg.control.topic";
   private static final String CONTROL_GROUP_ID_PREFIX_PROP = "iceberg.control.group-id-prefix";
   private static final String COMMIT_INTERVAL_MS_PROP = "iceberg.control.commit.interval-ms";
@@ -230,6 +232,14 @@ public class IcebergSinkConfig extends AbstractConfig {
         false,
         Importance.MEDIUM,
         "Set to true to set columns as optional during table create and evolution, false to respect schema");
+    configDef.define(
+        TABLES_DEBEZIUM_TEMPORAL_TYPES_ENABLED_PROP,
+        ConfigDef.Type.BOOLEAN,
+        false,
+        Importance.MEDIUM,
+        "Set to true to create timestamp, timestamptz and date columns for Debezium temporal "
+            + "types (io.debezium.time.ZonedTimestamp, Timestamp, MicroTimestamp, NanoTimestamp, "
+            + "Date) when creating tables or adding columns, false to keep them as string/long/int");
     configDef.define(
         TABLES_SCHEMA_CASE_INSENSITIVE_PROP,
         ConfigDef.Type.BOOLEAN,
@@ -514,7 +524,12 @@ public class IcebergSinkConfig extends AbstractConfig {
           String commitBranch =
               tableConfig.getOrDefault(COMMIT_BRANCH, tablesDefaultCommitBranch());
 
-          return new TableSinkConfig(routeRegex, idColumns, partitionBy, commitBranch);
+          return new TableSinkConfig(
+              routeRegex,
+              idColumns,
+              partitionBy,
+              commitBranch,
+              tableConfig.containsKey(PARTITION_BY));
         });
   }
 
@@ -581,6 +596,10 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public boolean schemaForceOptional() {
     return getBoolean(TABLES_SCHEMA_FORCE_OPTIONAL_PROP);
+  }
+
+  public boolean debeziumTemporalTypesEnabled() {
+    return getBoolean(TABLES_DEBEZIUM_TEMPORAL_TYPES_ENABLED_PROP);
   }
 
   public boolean schemaCaseInsensitive() {

@@ -19,8 +19,10 @@
 package org.apache.iceberg.connect.data;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -41,7 +43,11 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.types.Types.LongType;
 import org.apache.iceberg.types.Types.StringType;
+import org.apache.kafka.connect.data.SchemaBuilder;
+import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.errors.DataException;
 import org.apache.kafka.connect.sink.SinkRecord;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -95,5 +101,114 @@ public class TestIcebergWriterFactory {
     assertThat(capturedArguments.get(0)).isEqualTo(Namespace.of("foo1"));
     assertThat(capturedArguments.get(1)).isEqualTo(Namespace.of("foo1", "foo2"));
     assertThat(capturedArguments.get(2)).isEqualTo(Namespace.of("foo1", "foo2", "foo3"));
+  }
+
+  private static Catalog missingTableCatalog() {
+    Catalog catalog = mock(Catalog.class, withSettings().extraInterfaces(SupportsNamespaces.class));
+    when(catalog.loadTable(any())).thenThrow(new NoSuchTableException("no such table"));
+    return catalog;
+  }
+
+  private static IcebergSinkConfig partitionConfig(
+      List<String> partitionBy, boolean explicit, boolean debeziumTemporalTypes) {
+    TableSinkConfig tableConfig =
+        new TableSinkConfig(null, ImmutableList.of(), partitionBy, null, explicit);
+    IcebergSinkConfig config = mock(IcebergSinkConfig.class);
+    when(config.autoCreateProps()).thenReturn(ImmutableMap.of());
+    when(config.tableConfig(any())).thenReturn(tableConfig);
+    when(config.debeziumTemporalTypesEnabled()).thenReturn(debeziumTemporalTypes);
+    return config;
+  }
+
+  private static SinkRecord debeziumRecord() {
+    org.apache.kafka.connect.data.Schema valueSchema =
+        SchemaBuilder.struct()
+            .field("id", org.apache.kafka.connect.data.Schema.INT64_SCHEMA)
+            .field(
+                "created_at",
+                SchemaBuilder.string().name("io.debezium.time.ZonedTimestamp").build())
+            .build();
+    Struct value = new Struct(valueSchema).put("id", 1L).put("created_at", "2024-03-10T12:34:56Z");
+    return new SinkRecord("topic", 0, null, null, valueSchema, value, 0);
+  }
+
+  private static PartitionSpec createdSpec(Catalog catalog) {
+    ArgumentCaptor<PartitionSpec> specCaptor = ArgumentCaptor.forClass(PartitionSpec.class);
+    verify(catalog).createTable(any(), any(), specCaptor.capture(), any());
+    return specCaptor.getValue();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testDayPartitionOnDebeziumZonedTimestamp(boolean explicit) {
+    Catalog catalog = missingTableCatalog();
+    IcebergSinkConfig config = partitionConfig(ImmutableList.of("day(created_at)"), explicit, true);
+
+    new IcebergWriterFactory(catalog, config).autoCreateTable("db.tbl", debeziumRecord());
+
+    PartitionSpec spec = createdSpec(catalog);
+    assertThat(spec.isPartitioned()).isTrue();
+    assertThat(spec.fields().get(0).transform().toString()).isEqualTo("day");
+  }
+
+  @Test
+  public void testExplicitPartitionWrongTypeFails() {
+    // flag off: created_at is a string column, so day() cannot apply
+    Catalog catalog = missingTableCatalog();
+    IcebergSinkConfig config = partitionConfig(ImmutableList.of("day(created_at)"), true, false);
+    IcebergWriterFactory factory = new IcebergWriterFactory(catalog, config);
+
+    assertThatThrownBy(() -> factory.autoCreateTable("db.tbl", debeziumRecord()))
+        .isInstanceOf(DataException.class)
+        .hasMessageContaining("day(created_at)")
+        .hasMessageContaining("db.tbl");
+    verify(catalog, never()).createTable(any(), any(), any(), any());
+  }
+
+  @Test
+  public void testExplicitPartitionMissingColumnFails() {
+    Catalog catalog = missingTableCatalog();
+    IcebergSinkConfig config = partitionConfig(ImmutableList.of("day(updated_at)"), true, true);
+    IcebergWriterFactory factory = new IcebergWriterFactory(catalog, config);
+
+    assertThatThrownBy(() -> factory.autoCreateTable("db.tbl", debeziumRecord()))
+        .isInstanceOf(DataException.class)
+        .hasMessageContaining("Unable to create table partition spec [day(updated_at)]");
+    verify(catalog, never()).createTable(any(), any(), any(), any());
+  }
+
+  @Test
+  public void testDefaultPartitionMissingColumnIsUnpartitioned() {
+    Catalog catalog = missingTableCatalog();
+    IcebergSinkConfig config =
+        partitionConfig(ImmutableList.of("day(updated_at)", "bucket(id, 4)"), false, true);
+
+    new IcebergWriterFactory(catalog, config).autoCreateTable("db.tbl", debeziumRecord());
+
+    assertThat(createdSpec(catalog).isPartitioned()).isFalse();
+  }
+
+  @Test
+  public void testDefaultPartitionWrongTypeFails() {
+    Catalog catalog = missingTableCatalog();
+    IcebergSinkConfig config = partitionConfig(ImmutableList.of("day(created_at)"), false, false);
+    IcebergWriterFactory factory = new IcebergWriterFactory(catalog, config);
+
+    assertThatThrownBy(() -> factory.autoCreateTable("db.tbl", debeziumRecord()))
+        .isInstanceOf(DataException.class)
+        .hasMessageContaining("default partition spec");
+    verify(catalog, never()).createTable(any(), any(), any(), any());
+  }
+
+  @Test
+  public void testFailedPartitionSpecPropagatesFromCreateWriter() {
+    Catalog catalog = missingTableCatalog();
+    IcebergSinkConfig config = partitionConfig(ImmutableList.of("day(created_at)"), true, false);
+    when(config.autoCreateEnabled()).thenReturn(true);
+    IcebergWriterFactory factory = new IcebergWriterFactory(catalog, config);
+
+    assertThatThrownBy(() -> factory.createWriter("db.tbl", debeziumRecord(), false))
+        .isInstanceOf(DataException.class)
+        .hasMessageContaining("Unable to create table partition spec");
   }
 }

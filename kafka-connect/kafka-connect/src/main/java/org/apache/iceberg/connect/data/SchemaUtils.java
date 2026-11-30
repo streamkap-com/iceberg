@@ -201,6 +201,25 @@ class SchemaUtils {
     return specBuilder.build();
   }
 
+  /** Returns the source column names referenced by partition fields, e.g. "day(ts)" -> "ts". */
+  static List<String> partitionSourceColumns(List<String> partitionBy) {
+    return partitionBy.stream()
+        .map(
+            partitionField -> {
+              Matcher matcher = TRANSFORM_REGEX.matcher(partitionField);
+              if (!matcher.matches()) {
+                return partitionField;
+              }
+              String args = matcher.group(2);
+              String transform = matcher.group(1);
+              if ("bucket".equals(transform) || "truncate".equals(transform)) {
+                return Splitter.on(',').splitToList(args).get(0).trim();
+              }
+              return args.trim();
+            })
+        .collect(Collectors.toList());
+  }
+
   private static Pair<String, Integer> transformArgPair(String argsStr) {
     List<String> parts = Splitter.on(',').splitToList(argsStr);
     if (parts.size() != 2) {
@@ -245,11 +264,18 @@ class SchemaUtils {
             return DateType.get();
           } else if (Time.LOGICAL_NAME.equals(valueSchema.name())) {
             return TimeType.get();
+          } else if (config.debeziumTemporalTypesEnabled()
+              && DebeziumTemporal.DATE.equals(valueSchema.name())) {
+            return DateType.get();
           }
           return IntegerType.get();
         case INT64:
           if (Timestamp.LOGICAL_NAME.equals(valueSchema.name())) {
             return TimestampType.withZone();
+          } else if (config.debeziumTemporalTypesEnabled()
+              && DebeziumTemporal.isIntegerTimestamp(valueSchema.name())) {
+            // Debezium uses these for columns without a time zone, so keep wall-clock semantics
+            return TimestampType.withoutZone();
           }
           return LongType.get();
         case FLOAT32:
@@ -286,6 +312,11 @@ class SchemaUtils {
                   .collect(Collectors.toList());
           return StructType.of(structFields);
         case STRING:
+          if (config.debeziumTemporalTypesEnabled()
+              && DebeziumTemporal.ZONED_TIMESTAMP.equals(valueSchema.name())) {
+            return TimestampType.withZone();
+          }
+          return StringType.get();
         default:
           return StringType.get();
       }

@@ -21,6 +21,7 @@ package org.apache.iceberg.connect.data;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -31,6 +32,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.connect.IcebergSinkConfig;
+import org.apache.iceberg.connect.TableSinkConfig;
 import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.ForbiddenException;
@@ -111,20 +113,7 @@ class IcebergWriterFactory {
 
     createNamespaceIfNotExist(catalog, identifier.namespace());
 
-    List<String> partitionBy = config.tableConfig(tableName).partitionBy();
-    PartitionSpec spec;
-    try {
-      spec = SchemaUtils.createPartitionSpec(schema, partitionBy);
-    } catch (Exception e) {
-      LOG.error(
-          "Unable to create partition spec {}, table {} will be unpartitioned",
-          partitionBy,
-          identifier,
-          e);
-      spec = PartitionSpec.unpartitioned();
-    }
-
-    PartitionSpec partitionSpec = spec;
+    PartitionSpec partitionSpec = partitionSpec(tableName, identifier, schema);
     AtomicReference<Table> result = new AtomicReference<>();
     Tasks.range(1)
         .retry(IcebergSinkConfig.CREATE_TABLE_RETRIES)
@@ -151,6 +140,56 @@ class IcebergWriterFactory {
               }
             });
     return result.get();
+  }
+
+  /**
+   * Builds the partition spec for a new table.
+   *
+   * <p>A spec set for this table with its own {@code partition-by} must apply, so any failure is
+   * rethrown and fails the task rather than silently creating an unpartitioned table.
+   *
+   * <p>A spec from {@code default-partition-by} applies to every table, so a table that does not
+   * have one of the referenced columns is created unpartitioned (logged). If the columns exist but
+   * the spec still cannot be built (e.g. {@code day()} on a string or long column), the failure is
+   * rethrown.
+   */
+  private PartitionSpec partitionSpec(
+      String tableName, TableIdentifier identifier, org.apache.iceberg.Schema schema) {
+    TableSinkConfig tableConfig = config.tableConfig(tableName);
+    List<String> partitionBy = tableConfig.partitionBy();
+    if (partitionBy == null || partitionBy.isEmpty()) {
+      return PartitionSpec.unpartitioned();
+    }
+
+    if (!tableConfig.partitionByExplicit()) {
+      List<String> missing =
+          SchemaUtils.partitionSourceColumns(partitionBy).stream()
+              .filter(column -> schema.findField(column) == null)
+              .collect(Collectors.toList());
+      if (!missing.isEmpty()) {
+        LOG.warn(
+            "Default partition spec {} references columns {} that table {} does not have, "
+                + "table will be unpartitioned",
+            partitionBy,
+            missing,
+            identifier);
+        return PartitionSpec.unpartitioned();
+      }
+    }
+
+    try {
+      return SchemaUtils.createPartitionSpec(schema, partitionBy);
+    } catch (RuntimeException e) {
+      throw new DataException(
+          String.format(
+              Locale.ROOT,
+              "Unable to create %s partition spec %s for table %s: %s",
+              tableConfig.partitionByExplicit() ? "table" : "default",
+              partitionBy,
+              identifier,
+              e.getMessage()),
+          e);
+    }
   }
 
   /**
@@ -207,10 +246,7 @@ class IcebergWriterFactory {
         // Some REST catalogs (e.g. Polaris, Tabular) return 404 when creating a namespace
         // if the parent namespace doesn't exist. Fall back to checking existence and creating
         // with explicit parent validation.
-        LOG.warn(
-            "Failed to create namespace {} directly, attempting fallback",
-            namespace,
-            ex);
+        LOG.warn("Failed to create namespace {} directly, attempting fallback", namespace, ex);
         try {
           if (!nsCatalog.namespaceExists(namespace)) {
             nsCatalog.createNamespace(namespace);
