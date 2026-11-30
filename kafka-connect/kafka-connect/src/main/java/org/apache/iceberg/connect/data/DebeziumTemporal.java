@@ -36,6 +36,13 @@ import org.apache.iceberg.util.DateTimeUtil;
  * (e.g. 9223372036825200000 for Timestamp/MicroTimestamp, Long.MAX_VALUE for NanoTimestamp,
  * 2146033979 days for Date). Clamping keeps the sign and ordering, keeps NOT NULL columns writable,
  * and stays inside the range every query engine can read.
+ *
+ * <p>Keep these bounds in step with the defaults of Streamkap's SanitizeFields SMT
+ * (streamkap-transforms, temporal.min / temporal.max). That SMT is the opt-in, configurable layer
+ * (per-column, CLAMP or NULLIFY, custom bounds); this is the always-on safety net for columns it
+ * does not cover. When it runs first, values arrive in range and this clamp is a no-op. One known
+ * difference: SanitizeFields does not treat NanoTimestamp Long.MAX_VALUE / Long.MIN_VALUE as
+ * infinity (they fall inside the bounds, in 2262 / 1677), whereas this class clamps them.
  */
 final class DebeziumTemporal {
 
