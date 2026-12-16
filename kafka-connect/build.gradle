@@ -139,6 +139,8 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
     implementation 'com.google.cloud:google-cloud-storage'
     implementation 'com.google.cloud:google-cloud-bigquery'
     implementation 'com.google.cloud:google-cloud-core'
+    // GCSFileIO reads and writes through the GCS analytics-core client; iceberg-gcp only has it compileOnly
+    implementation libs.gcs.analytics.core
 
     implementation project(':iceberg-azure')
     implementation platform(libs.azuresdk.bom)
