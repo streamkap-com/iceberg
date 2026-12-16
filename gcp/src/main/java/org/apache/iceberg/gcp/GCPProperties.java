@@ -54,6 +54,12 @@ public class GCPProperties implements Serializable {
   public static final String GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT =
       "gcs.oauth2.refresh-credentials-endpoint";
 
+  /**
+   * Service account key JSON, used instead of Application Default Credentials. Shared with {@code
+   * BigQueryProperties} so one setting authenticates both GCS and the BigQuery metastore catalog.
+   */
+  public static final String GCP_CREDENTIALS_JSON = "gcp.credentials-json";
+
   // Impersonation properties
   public static final String GCS_IMPERSONATE_SERVICE_ACCOUNT = "gcs.impersonate.service-account";
   public static final String GCS_IMPERSONATE_LIFETIME_SECONDS = "gcs.impersonate.lifetime-seconds";
@@ -99,6 +105,7 @@ public class GCPProperties implements Serializable {
   private boolean gcsOauth2RefreshCredentialsEnabled;
   private boolean gcsAnalyticsCoreEnabled;
 
+  private String credentialsJson;
   private String gcsImpersonateServiceAccount;
   private int gcsImpersonateLifetimeSeconds;
   private List<String> gcsImpersonateDelegates;
@@ -184,6 +191,7 @@ public class GCPProperties implements Serializable {
         PropertyUtil.propertyAsInt(
             properties, GCS_DELETE_BATCH_SIZE, GCS_DELETE_BATCH_SIZE_DEFAULT);
 
+    credentialsJson = properties.get(GCP_CREDENTIALS_JSON);
     gcsImpersonateServiceAccount = properties.get(GCS_IMPERSONATE_SERVICE_ACCOUNT);
     gcsImpersonateLifetimeSeconds =
         PropertyUtil.propertyAsInt(
@@ -241,6 +249,10 @@ public class GCPProperties implements Serializable {
 
   public Optional<Date> oauth2TokenExpiresAt() {
     return Optional.ofNullable(gcsOAuth2TokenExpiresAt);
+  }
+
+  public Optional<String> credentialsJson() {
+    return Optional.ofNullable(credentialsJson).filter(json -> !json.isBlank());
   }
 
   public Optional<String> impersonateServiceAccount() {

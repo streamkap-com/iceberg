@@ -21,7 +21,12 @@ package org.apache.iceberg.gcp.bigquery;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.google.auth.oauth2.ServiceAccountCredentials;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPairGenerator;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -91,5 +96,52 @@ public class TestBigQueryProperties {
         .containsExactly("default");
     assertThat(bigQueryProperties.parseCommaSeparatedList("", Arrays.asList("default")))
         .containsExactly("default");
+  }
+
+  @Test
+  public void testCredentialsJsonIsUsedForMetastoreClient() throws Exception {
+    BigQueryProperties bigQueryProperties =
+        new BigQueryProperties(
+            Map.of(
+                BigQueryProperties.PROJECT_ID,
+                "test-project",
+                BigQueryProperties.CREDENTIALS_JSON,
+                serviceAccountJson()));
+
+    assertThat(bigQueryProperties.metastoreOptions().getCredentials())
+        .isInstanceOfSatisfying(
+            ServiceAccountCredentials.class,
+            credentials ->
+                assertThat(credentials.getClientEmail())
+                    .isEqualTo("sink@test-project.iam.gserviceaccount.com"));
+  }
+
+  @Test
+  public void testInvalidCredentialsJsonFailsWithoutEchoingIt() {
+    BigQueryProperties bigQueryProperties =
+        new BigQueryProperties(
+            Map.of(
+                BigQueryProperties.PROJECT_ID, "test-project",
+                BigQueryProperties.CREDENTIALS_JSON, "{\"secret-marker\": true}"));
+
+    assertThatThrownBy(bigQueryProperties::metastoreOptions)
+        .isInstanceOf(UncheckedIOException.class)
+        .hasMessageContaining(BigQueryProperties.CREDENTIALS_JSON)
+        .hasMessageNotContaining("secret-marker");
+  }
+
+  private static String serviceAccountJson() throws Exception {
+    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(2048);
+    String pem =
+        "-----BEGIN PRIVATE KEY-----\n"
+            + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.UTF_8))
+                .encodeToString(generator.generateKeyPair().getPrivate().getEncoded())
+            + "\n-----END PRIVATE KEY-----\n";
+    return "{\"type\":\"service_account\",\"project_id\":\"test-project\","
+        + "\"private_key_id\":\"test-key-id\",\"private_key\":\""
+        + pem.replace("\n", "\\n")
+        + "\",\"client_email\":\"sink@test-project.iam.gserviceaccount.com\","
+        + "\"client_id\":\"1\",\"token_uri\":\"https://oauth2.googleapis.com/token\"}";
   }
 }

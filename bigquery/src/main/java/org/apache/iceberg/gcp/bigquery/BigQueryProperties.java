@@ -23,9 +23,11 @@ import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.cloud.ServiceOptions;
 import com.google.cloud.bigquery.BigQueryOptions;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +47,9 @@ class BigQueryProperties implements Serializable {
   public static final String GCP_LOCATION = "gcp.bigquery.location";
   public static final String LIST_ALL_TABLES = "gcp.bigquery.list-all-tables";
 
+  /** Service account key JSON; same key as GCPProperties.GCP_CREDENTIALS_JSON. */
+  public static final String CREDENTIALS_JSON = "gcp.credentials-json";
+
   // Service account impersonation properties.
   public static final String IMPERSONATE_SERVICE_ACCOUNT =
       "gcp.bigquery.impersonate.service-account";
@@ -61,6 +66,7 @@ class BigQueryProperties implements Serializable {
   private final String projectId;
   private final String location;
   private final boolean listAllTables;
+  private final String credentialsJson;
   private final String impersonateServiceAccount;
   private final int lifetimeSeconds;
   private final List<String> scopes;
@@ -109,6 +115,9 @@ class BigQueryProperties implements Serializable {
 
     this.listAllTables = Boolean.parseBoolean(properties.getOrDefault(LIST_ALL_TABLES, "true"));
 
+    String json = properties.get(CREDENTIALS_JSON);
+    this.credentialsJson = json == null || json.isBlank() ? null : json;
+
     // Impersonation properties, optional
     this.impersonateServiceAccount = properties.get(IMPERSONATE_SERVICE_ACCOUNT);
 
@@ -150,13 +159,27 @@ class BigQueryProperties implements Serializable {
             .setLocation(location)
             .setRetrySettings(ServiceOptions.getDefaultRetrySettings());
 
-    if (impersonateServiceAccount != null) {
+    if (credentialsJson != null) {
+      builder.setCredentials(buildCredentialsFromJson());
+    } else if (impersonateServiceAccount != null) {
       builder.setCredentials(buildImpersonatedCredentials());
     } else {
       builder.setCredentials(buildApplicationDefaultCredentials());
     }
 
     return builder.build();
+  }
+
+  private GoogleCredentials buildCredentialsFromJson() {
+    try {
+      return GoogleCredentials.fromStream(
+              new ByteArrayInputStream(credentialsJson.getBytes(StandardCharsets.UTF_8)))
+          .createScoped(BigqueryScopes.all());
+    } catch (IOException e) {
+      // The message never includes the key material.
+      throw new UncheckedIOException(
+          "Failed to read BigQuery credentials from " + CREDENTIALS_JSON, e);
+    }
   }
 
   private GoogleCredentials buildApplicationDefaultCredentials() {
