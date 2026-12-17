@@ -21,16 +21,12 @@ package org.apache.iceberg.connect.data;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.apache.iceberg.DataFile;
-import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.ExpireSnapshots;
-import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.RewriteFiles;
@@ -38,7 +34,10 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.data.DeleteFilter;
+import org.apache.iceberg.data.GenericDeleteFilter;
 import org.apache.iceberg.data.GenericFileWriterFactory;
+import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IdentityPartitionConverters;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.formats.FormatModelRegistry;
@@ -252,26 +251,34 @@ public class TableCompactor {
 
     try {
       long skippedRecords = 0;
+      Schema tableSchema = table.schema();
       for (FileScanTask task : fileScanTasks) {
-        // Build delete set per-task: task.deletes() returns only the delete files
-        // applicable to this specific data file (based on sequence number).
-        // This ensures we don't filter out records from newer data files
-        // that were written alongside or after the equality delete file.
-        Set<List<Object>> taskDeleteKeys =
-            buildEqualityDeleteSet(table, List.of(task));
-        List<String> taskEqFieldNames =
-            getEqualityFieldNames(table, List.of(task));
-        boolean taskHasDeletes = !taskDeleteKeys.isEmpty();
+        // Apply every delete file attached to this data file, position AND equality deletes.
+        // task.deletes() carries only the delete files that apply to this data file by sequence
+        // number; GenericDeleteFilter is Iceberg's standard reader-side delete application.
+        DeleteFilter<Record> deleteFilter =
+            new GenericDeleteFilter(table.io(), task, tableSchema, tableSchema);
+        Schema readSchema = deleteFilter.requiredSchema();
+        long[] readCount = {0};
 
-        try (CloseableIterable<Record> records = openFile(table, task)) {
-          for (Record record : records) {
-            if (taskHasDeletes
-                && isDeletedRecord(record, taskDeleteKeys, taskEqFieldNames)) {
-              skippedRecords++;
-              continue;
-            }
-            writer.write(record);
+        try (CloseableIterable<Record> liveRecords =
+            deleteFilter.filter(
+                CloseableIterable.transform(
+                    openFile(table, task, readSchema),
+                    record -> {
+                      readCount[0]++;
+                      return record;
+                    }))) {
+          long writtenCount = 0;
+          for (Record record : liveRecords) {
+            // readSchema may append _pos for position deletes; write only the table columns
+            writer.write(
+                readSchema.columns().size() == tableSchema.columns().size()
+                    ? record
+                    : copyToSchema(record, tableSchema));
+            writtenCount++;
           }
+          skippedRecords += readCount[0] - writtenCount;
         }
       }
 
@@ -303,79 +310,12 @@ public class TableCompactor {
     }
   }
 
-  /**
-   * Reads all equality delete files associated with the given scan tasks and builds a set of
-   * deleted key tuples. Each key is a list of field values matching the equality field IDs.
-   */
-  private Set<List<Object>> buildEqualityDeleteSet(
-      Table table, List<FileScanTask> fileScanTasks) {
-    Set<List<Object>> deleteKeys = new HashSet<>();
-    Set<String> processedLocations = new HashSet<>();
-
-    for (FileScanTask task : fileScanTasks) {
-      for (DeleteFile deleteFile : task.deletes()) {
-        if (deleteFile.content() != FileContent.EQUALITY_DELETES) {
-          continue;
-        }
-        if (!processedLocations.add(deleteFile.location())) {
-          continue;
-        }
-
-        List<Integer> eqFieldIds = deleteFile.equalityFieldIds();
-        List<String> fieldNames =
-            eqFieldIds.stream()
-                .map(id -> table.schema().findField(id).name())
-                .collect(Collectors.toList());
-
-        Schema eqSchema = table.schema().select(fieldNames);
-
-        InputFile input =
-            table.io().newInputFile(deleteFile.location(), deleteFile.fileSizeInBytes());
-        ReadBuilder<Record, ?> readBuilder =
-            FormatModelRegistry.readBuilder(deleteFile.format(), Record.class, input);
-
-        try (CloseableIterable<Record> records =
-            readBuilder.project(eqSchema).caseSensitive(true).build()) {
-          for (Record record : records) {
-            List<Object> key = new ArrayList<>(fieldNames.size());
-            for (String fieldName : fieldNames) {
-              key.add(record.getField(fieldName));
-            }
-            deleteKeys.add(key);
-          }
-        } catch (IOException e) {
-          throw new UncheckedIOException(
-              "Failed to read equality delete file: " + deleteFile.location(), e);
-        }
-      }
+  private static Record copyToSchema(Record record, Schema schema) {
+    Record copy = GenericRecord.create(schema);
+    for (int i = 0; i < schema.columns().size(); i++) {
+      copy.set(i, record.get(i, Object.class));
     }
-
-    return deleteKeys;
-  }
-
-  /**
-   * Extracts the equality field names from the first equality delete file found in the scan tasks.
-   */
-  private List<String> getEqualityFieldNames(Table table, List<FileScanTask> fileScanTasks) {
-    for (FileScanTask task : fileScanTasks) {
-      for (DeleteFile deleteFile : task.deletes()) {
-        if (deleteFile.content() == FileContent.EQUALITY_DELETES) {
-          return deleteFile.equalityFieldIds().stream()
-              .map(id -> table.schema().findField(id).name())
-              .collect(Collectors.toList());
-        }
-      }
-    }
-    return List.of();
-  }
-
-  private boolean isDeletedRecord(
-      Record record, Set<List<Object>> deleteKeys, List<String> eqFieldNames) {
-    List<Object> key = new ArrayList<>(eqFieldNames.size());
-    for (String fieldName : eqFieldNames) {
-      key.add(record.getField(fieldName));
-    }
-    return deleteKeys.contains(key);
+    return copy;
   }
 
   /**
@@ -413,7 +353,7 @@ public class TableCompactor {
     return expired.size();
   }
 
-  private CloseableIterable<Record> openFile(Table table, FileScanTask task) {
+  private CloseableIterable<Record> openFile(Table table, FileScanTask task, Schema projection) {
     InputFile input = table.io().newInputFile(task.file());
     Map<Integer, ?> partition =
         PartitionUtil.constantsMap(task, IdentityPartitionConverters::convertConstant);
@@ -422,7 +362,7 @@ public class TableCompactor {
         FormatModelRegistry.readBuilder(task.file().format(), Record.class, input);
 
     return builder
-        .project(table.schema())
+        .project(projection)
         .idToConstant(partition)
         .split(task.start(), task.length())
         .caseSensitive(true)

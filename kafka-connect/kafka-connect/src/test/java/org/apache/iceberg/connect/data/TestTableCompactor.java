@@ -26,10 +26,14 @@ import static org.mockito.Mockito.when;
 import java.io.File;
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -47,6 +51,7 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
+import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -295,6 +300,106 @@ public class TestTableCompactor {
     TableCompactor tinyCompactor = new TableCompactor(1, 2, 100);
     List<FileScanTask> noSmallFiles = tinyCompactor.findSmallFiles(table);
     assertThat(noSmallFiles).isEmpty();
+  }
+
+  @Test
+  public void testCompactAppliesPositionDeleteFromSameCommit() throws IOException {
+    upsertCommit(ImmutableList.of(row(1, "a"), row(2, "b"), row(3, "c")));
+    // Insert then delete key 10 in one commit: the delete is a POSITION delete on the new file
+    upsertCommit(
+        ImmutableList.of(
+            row(4, "d"), row(10, "ghost"), new RecordWrapper(row(10, "ghost"), Operation.DELETE)));
+    assertThat(deleteFiles(FileContent.POSITION_DELETES)).isNotEmpty();
+    assertThat(readById()).doesNotContainKey(10L).hasSize(4);
+
+    TableCompactor.CompactionResult result =
+        new TableCompactor(512 * 1024 * 1024, 2, 100).compact(table, null);
+
+    assertThat(result.filesRemoved()).isEqualTo(2);
+    assertThat(readById()).doesNotContainKey(10L).hasSize(4);
+  }
+
+  @Test
+  public void testCompactKeepsLatestVersionAfterUpdatesInSameCommit() throws IOException {
+    upsertCommit(ImmutableList.of(row(1, "a"), row(2, "b")));
+    // Upsert key 10 three times in one commit: the two older versions are POSITION-deleted
+    upsertCommit(ImmutableList.of(row(10, "v1"), row(10, "v2"), row(10, "v3")));
+    assertThat(readById().get(10L)).containsExactly("v3");
+
+    new TableCompactor(512 * 1024 * 1024, 2, 100).compact(table, null);
+
+    assertThat(readById().get(10L)).containsExactly("v3");
+    assertThat(readById()).hasSize(3);
+  }
+
+  @Test
+  public void testCompactAppliesEqualityDeletesAcrossCommits() throws IOException {
+    upsertCommit(ImmutableList.of(row(1, "a"), row(2, "b"), row(3, "c"), row(4, "d")));
+    // Later commit: update key 2, delete key 3 → EQUALITY deletes against the first file
+    upsertCommit(ImmutableList.of(row(2, "b2"), new RecordWrapper(row(3, "c"), Operation.DELETE)));
+    assertThat(deleteFiles(FileContent.EQUALITY_DELETES)).isNotEmpty();
+
+    new TableCompactor(512 * 1024 * 1024, 2, 100).compact(table, null);
+
+    assertThat(readById())
+        .containsOnlyKeys(1L, 2L, 4L)
+        .containsEntry(1L, List.of("a"))
+        .containsEntry(2L, List.of("b2"))
+        .containsEntry(4L, List.of("d"));
+  }
+
+  private Record row(long id, String data) {
+    Record record = GenericRecord.create(SCHEMA);
+    record.setField("id", id);
+    record.setField("data", data);
+    record.setField("id2", id);
+    return record;
+  }
+
+  /** One sink commit in upsert mode: data + equality/position deletes in a single RowDelta. */
+  private void upsertCommit(List<Record> records) {
+    IcebergSinkConfig upsertConfig = mock(IcebergSinkConfig.class);
+    when(upsertConfig.tableConfig(any())).thenReturn(mock(TableSinkConfig.class));
+    when(upsertConfig.writeProps()).thenReturn(ImmutableMap.of("write.format.default", "parquet"));
+    when(upsertConfig.upsertModeEnabled()).thenReturn(true);
+    TableReference tableRef =
+        TableReference.of("test_catalog", TableIdentifier.of("test_table"), UUID.randomUUID());
+    try (TaskWriter<Record> writer = RecordUtils.createTableWriter(table, tableRef, upsertConfig)) {
+      for (Record record : records) {
+        writer.write(record);
+      }
+      WriteResult result = writer.complete();
+      RowDelta rowDelta = table.newRowDelta();
+      for (DataFile dataFile : result.dataFiles()) {
+        rowDelta.addRows(dataFile);
+      }
+      for (DeleteFile deleteFile : result.deleteFiles()) {
+        rowDelta.addDeletes(deleteFile);
+      }
+      rowDelta.commit();
+    } catch (IOException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private List<DeleteFile> deleteFiles(FileContent content) throws IOException {
+    List<DeleteFile> deletes = Lists.newArrayList();
+    for (FileScanTask task : scanFiles()) {
+      task.deletes().stream().filter(d -> d.content() == content).forEach(deletes::add);
+    }
+    return deletes;
+  }
+
+  /** Live rows grouped by id, with every visible version of {@code data} per id. */
+  private Map<Long, List<String>> readById() throws IOException {
+    Map<Long, List<String>> byId = Maps.newHashMap();
+    try (CloseableIterable<Record> records = IcebergGenerics.read(table).build()) {
+      for (Record record : records) {
+        byId.computeIfAbsent((Long) record.getField("id"), k -> Lists.newArrayList())
+            .add((String) record.getField("data"));
+      }
+    }
+    return byId;
   }
 
   private void writeRecords(int startId, int count) {
