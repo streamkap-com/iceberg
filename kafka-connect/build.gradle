@@ -189,6 +189,10 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
     integrationImplementation libs.httpcomponents.httpclient5
     integrationImplementation libs.awaitility
     integrationImplementation libs.analyticsaccelerator.s3
+    // Streamkap: org.apache.iceberg.connect.streamkap ITs read rows back with deletes applied
+    integrationImplementation project(':iceberg-data')
+    integrationRuntimeOnly project(':iceberg-parquet')
+    integrationRuntimeOnly libs.hadoop3.client
   }
 
   task integrationTest(type: Test) {
@@ -253,6 +257,8 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
   installHiveDist.dependsOn processResources
 
   integrationTest.dependsOn installDist
+  // Streamkap: the ITs run the hive distribution, the one the connector image ships
+  integrationTest.dependsOn installHiveDist
   check.dependsOn integrationTest
 
   assemble.dependsOn distZip, hiveDistZip
