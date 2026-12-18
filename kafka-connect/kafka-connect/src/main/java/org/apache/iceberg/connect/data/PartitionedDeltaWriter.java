@@ -41,6 +41,8 @@ class PartitionedDeltaWriter extends BaseDeltaTaskWriter {
   private final PartitionKey partitionKey;
   private final InternalRecordWrapper wrapper;
   private final int closeThreads;
+  private int closedPartitions;
+  private int closeThreadsUsed = 1;
 
   PartitionedDeltaWriter(
       PartitionSpec spec,
@@ -88,6 +90,9 @@ class PartitionedDeltaWriter extends BaseDeltaTaskWriter {
 
   @Override
   public void close() throws IOException {
+    closedPartitions = writers.size();
+    closeThreadsUsed =
+        closeThreads > 1 && closedPartitions > 1 ? Math.min(closeThreads, closedPartitions) : 1;
     if (closeThreads > 1 && writers.size() > 1) {
       closeInParallel();
     } else {
@@ -97,6 +102,16 @@ class PartitionedDeltaWriter extends BaseDeltaTaskWriter {
     }
     writers.clear();
     super.close();
+  }
+
+  @Override
+  int closedPartitions() {
+    return closedPartitions;
+  }
+
+  @Override
+  int closeThreadsUsed() {
+    return closeThreadsUsed;
   }
 
   /**

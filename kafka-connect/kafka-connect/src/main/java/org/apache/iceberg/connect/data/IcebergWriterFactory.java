@@ -137,7 +137,7 @@ class IcebergWriterFactory {
                     describe(result.get()),
                     config.autoCreateProps());
               } catch (AlreadyExistsException e) {
-                LOG.info("Table {} was created concurrently, loading it", identifier);
+                LOG.info("Table {} was created concurrently, loading it", identifier, e);
                 result.set(catalog.loadTable(identifier));
               } catch (NoSuchNamespaceException e) {
                 // Some REST catalogs (e.g. Polaris) reject createTable if the namespace

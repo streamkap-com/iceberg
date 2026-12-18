@@ -40,6 +40,10 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
   private final boolean upsertMode;
   private final boolean hardDeleteEnabled;
   private final String hardDeleteField;
+  // per-writer operation counts for the close log; a writer lives one commit cycle
+  private long inserts;
+  private long updates;
+  private long deletes;
 
   BaseDeltaTaskWriter(
       PartitionSpec spec,
@@ -96,18 +100,36 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
 
     switch (op) {
       case INSERT:
+        inserts++;
         writer.write(row);
         break;
       case UPDATE:
+        updates++;
         writer.delete(row);
         writer.write(row);
         break;
       case DELETE:
+        deletes++;
         writer.delete(row);
         break;
       default:
         throw new UnsupportedOperationException("Unknown operation: " + op);
     }
+  }
+
+  /** "inserts/updates/deletes" written so far: updates are delete + write (upsert). */
+  String operationCounts() {
+    return inserts + "/" + updates + "/" + deletes;
+  }
+
+  /** Partition writers the last close closed. */
+  int closedPartitions() {
+    return 1;
+  }
+
+  /** Threads the last close used: 1 is the serial loop on the task thread. */
+  int closeThreadsUsed() {
+    return 1;
   }
 
   private boolean isHardDelete(Record row) {
