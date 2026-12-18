@@ -45,10 +45,12 @@ import org.apache.iceberg.FileContent;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotAncestryValidator;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.connect.IcebergSinkConfig;
+import org.apache.iceberg.connect.data.EqualityDeleteResolver;
 import org.apache.iceberg.connect.data.TableCompactor;
 import org.apache.iceberg.connect.events.CommitComplete;
 import org.apache.iceberg.connect.events.CommitToTable;
@@ -87,6 +89,8 @@ class Coordinator extends Channel {
   private final CommitState commitState;
   private final TableCompactor compactor;
   private final int compactionCommitThreshold;
+  private final EqualityDeleteResolver resolver;
+  private final String resolverBranch;
   private int commitsSinceCompaction;
   private volatile boolean terminated;
 
@@ -138,6 +142,13 @@ class Coordinator extends Channel {
       this.compactionCommitThreshold = 0;
     }
     this.commitsSinceCompaction = 0;
+    if (config.equalityDeleteResolverEnabled()) {
+      this.resolver = new EqualityDeleteResolver(config.equalityDeleteResolverThreads());
+      this.resolverBranch = config.equalityDeleteResolverBranch();
+    } else {
+      this.resolver = null;
+      this.resolverBranch = null;
+    }
 
     LOG.info(
         "Coordinator started for {} member(s), {} partition(s), commit interval {} ms, timeout {} ms, compaction {} (every {} commits, target {} bytes, equality-delete threshold {}, delete-file threshold {}, max files {}, max bytes {}, threads {}, expire {} retain-last {})",
@@ -155,6 +166,91 @@ class Coordinator extends Channel {
         compactor == null ? null : config.compactionThreads(),
         compactor == null ? null : config.compactionExpireSnapshots(),
         compactor == null ? null : config.compactionRetainLast());
+    if (resolver != null) {
+      LOG.info(
+          "Equality-delete resolver on: commits go to branch {}, resolved, then published with {} threads",
+          resolverBranch,
+          config.equalityDeleteResolverThreads());
+    }
+  }
+
+  /** The branch the sink and the compactor commit to: the resolver's branch when it is on. */
+  private String writeBranch(TableIdentifier tableIdentifier) {
+    return resolver != null
+        ? resolverBranch
+        : config.tableConfig(tableIdentifier.toString()).commitBranch();
+  }
+
+  /** Branch readers see (null: main). */
+  private String publishBranch(TableIdentifier tableIdentifier) {
+    return config.tableConfig(tableIdentifier.toString()).commitBranch();
+  }
+
+  /** Creates the resolver branch from the published head when it does not exist yet. */
+  private void ensureResolverBranch(Table table, TableIdentifier tableIdentifier) {
+    if (resolver == null || table.snapshot(resolverBranch) != null) {
+      return;
+    }
+    Snapshot published = latestSnapshot(table, publishBranch(tableIdentifier));
+    if (published != null) {
+      table.manageSnapshots().createBranch(resolverBranch, published.snapshotId()).commit();
+      LOG.info(
+          "Created branch {} at snapshot {} for table {}",
+          resolverBranch,
+          published.snapshotId(),
+          tableIdentifier);
+    }
+  }
+
+  /**
+   * Resolves the resolver branch's equality deletes into position deletes, then fast-forwards the
+   * published branch to it. A failed resolve publishes nothing this cycle (the next one resolves
+   * everything left); a failed fast-forward means the published branch moved outside the sink.
+   */
+  private void resolveAndPublish(Table table, TableIdentifier tableIdentifier, boolean resolve) {
+    if (resolver == null) {
+      return;
+    }
+    String published = publishBranch(tableIdentifier);
+    String publishedRef = published == null ? SnapshotRef.MAIN_BRANCH : published;
+    long start = System.nanoTime();
+    if (resolve) {
+      try {
+        EqualityDeleteResolver.Result result = resolver.resolve(table, resolverBranch);
+        LOG.info(
+            "Equality deletes resolved for table {} on {}: {}",
+            tableIdentifier,
+            resolverBranch,
+            result);
+      } catch (Exception e) {
+        LOG.warn(
+            "Resolving equality deletes failed for table {} on {}, {} not published this cycle, retried next cycle",
+            tableIdentifier,
+            resolverBranch,
+            publishedRef,
+            e);
+        return;
+      }
+    }
+    try {
+      table.refresh();
+      table.manageSnapshots().fastForwardBranch(publishedRef, resolverBranch).commit();
+      LOG.info(
+          "Published table {}: {} fast-forwarded to {} snapshot {} in {} ms",
+          tableIdentifier,
+          publishedRef,
+          resolverBranch,
+          table.snapshot(resolverBranch).snapshotId(),
+          (System.nanoTime() - start) / 1_000_000);
+    } catch (Exception e) {
+      LOG.error(
+          "Could not fast-forward {} to {} for table {}: {} changed outside the sink, readers stay on its current snapshot until it is fixed",
+          publishedRef,
+          resolverBranch,
+          tableIdentifier,
+          publishedRef,
+          e);
+    }
   }
 
   void process() {
@@ -288,7 +384,7 @@ class Coordinator extends Channel {
       long start = System.nanoTime();
       try {
         Table table = catalog.loadTable(tableIdentifier);
-        String branch = config.tableConfig(tableIdentifier.toString()).commitBranch();
+        String branch = writeBranch(tableIdentifier);
 
         LOG.info(
             "Running compaction check for table {}, branch {}, after commit {}",
@@ -296,6 +392,9 @@ class Coordinator extends Channel {
             branch,
             commitState.currentCommitId());
         TableCompactor.CompactionResult result = compactor.compact(table, branch);
+        if (result.hasChanges()) {
+          resolveAndPublish(table, tableIdentifier, false);
+        }
         LOG.info(
             "Compaction result for table {}: {}, {} ms",
             tableIdentifier,
@@ -349,7 +448,8 @@ class Coordinator extends Channel {
       return;
     }
 
-    String branch = config.tableConfig(tableIdentifier.toString()).commitBranch();
+    String branch = writeBranch(tableIdentifier);
+    ensureResolverBranch(table, tableIdentifier);
 
     // Control topic partition offsets may include a subset of partition ids if there were no
     // records for other partitions.  Merge the updated topic partitions with the last committed
@@ -431,6 +531,8 @@ class Coordinator extends Channel {
         deleteFiles.forEach(deltaOp::addDeletes);
         deltaOp.commit();
       }
+
+      resolveAndPublish(table, tableIdentifier, !deleteFiles.isEmpty());
 
       Long snapshotId = latestSnapshot(table, branch).snapshotId();
       Event event =

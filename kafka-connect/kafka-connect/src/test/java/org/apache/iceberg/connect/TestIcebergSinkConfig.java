@@ -130,6 +130,28 @@ public class TestIcebergSinkConfig {
   }
 
   @Test
+  public void testEqualityDeleteResolverDefaultsOff() {
+    Map<String, String> props =
+        ImmutableMap.of(
+            "topics", "source-topic",
+            "iceberg.catalog.type", "rest",
+            "iceberg.tables", "db.landing");
+    IcebergSinkConfig config = new IcebergSinkConfig(props);
+    assertThat(config.equalityDeleteResolverEnabled()).isFalse();
+    assertThat(config.equalityDeleteResolverThreads()).isEqualTo(8);
+    assertThat(config.equalityDeleteResolverBranch()).isEqualTo("streamkap-ingest");
+
+    Map<String, String> on =
+        ImmutableMap.<String, String>builder()
+            .putAll(props)
+            .put("iceberg.tables.equality-delete-resolver.enabled", "true")
+            .put("iceberg.tables.equality-delete-resolver.threads", "32")
+            .build();
+    assertThat(new IcebergSinkConfig(on).equalityDeleteResolverEnabled()).isTrue();
+    assertThat(new IcebergSinkConfig(on).equalityDeleteResolverThreads()).isEqualTo(32);
+  }
+
+  @Test
   public void testHardDeleteCustomField() {
     Map<String, String> props =
         ImmutableMap.<String, String>builder()

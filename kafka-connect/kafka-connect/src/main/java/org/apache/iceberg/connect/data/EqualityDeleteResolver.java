@@ -40,6 +40,7 @@ import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
 import org.apache.iceberg.MetadataColumns;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -55,9 +56,11 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
+import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.util.SnapshotUtil;
 import org.apache.iceberg.util.StructLikeSet;
 import org.apache.iceberg.util.Tasks;
 import org.apache.iceberg.util.ThreadPools;
@@ -192,6 +195,9 @@ public class EqualityDeleteResolver {
     positionDeletes.forEach(rowDelta::addDeletes);
     equalityDeletes.forEach(rowDelta::removeDeletes);
     rowDelta.set("streamkap.equality-deletes-resolved", String.valueOf(equalityDeletes.size()));
+    // carry the sink offsets, like compaction commits: expiry must never leave the head without
+    // them
+    sinkOffsets(table, head).forEach(rowDelta::set);
     if (branch != null) {
       rowDelta.toBranch(branch);
     }
@@ -235,6 +241,25 @@ public class EqualityDeleteResolver {
     } else {
       items.forEach(work);
     }
+  }
+
+  /** {@code kafka.connect.offsets.*} of the nearest ancestor of {@code head} that has them. */
+  static Map<String, String> sinkOffsets(Table table, Snapshot head) {
+    for (Snapshot snapshot : SnapshotUtil.ancestorsOf(head.snapshotId(), table::snapshot)) {
+      Map<String, String> offsets = Maps.newHashMap();
+      snapshot
+          .summary()
+          .forEach(
+              (key, value) -> {
+                if (key.startsWith("kafka.connect.offsets.")) {
+                  offsets.put(key, value);
+                }
+              });
+      if (!offsets.isEmpty()) {
+        return offsets;
+      }
+    }
+    return Map.of();
   }
 
   private static List<DeleteFile> liveEqualityDeletes(Table table, Snapshot head) {
@@ -302,12 +327,7 @@ public class EqualityDeleteResolver {
         for (KeySet set : keySets) {
           if (set.contains(row)) {
             if (writer == null) {
-              writer =
-                  writerFactory.newPositionDeleteWriter(
-                      fileFactory.newOutputFile(
-                          table.specs().get(dataFile.specId()), dataFile.partition()),
-                      table.specs().get(dataFile.specId()),
-                      dataFile.partition());
+              writer = newPositionDeleteWriter(table, dataFile, writerFactory, fileFactory);
             }
             writer.write(
                 positionDelete.set(dataFile.location(), (Long) row.get(posIndex, Long.class)));
@@ -330,6 +350,23 @@ public class EqualityDeleteResolver {
       }
     }
     return writer == null ? null : writer.toDeleteFile();
+  }
+
+  /**
+   * Like Iceberg's task writers: no partition path for an unpartitioned spec, else the file lands
+   * at {@code data//name}, which S3-compatible stores reject.
+   */
+  private static PositionDeleteWriter<Record> newPositionDeleteWriter(
+      Table table,
+      DataFile dataFile,
+      GenericFileWriterFactory writerFactory,
+      OutputFileFactory fileFactory) {
+    PartitionSpec spec = table.specs().get(dataFile.specId());
+    if (spec.isUnpartitioned()) {
+      return writerFactory.newPositionDeleteWriter(fileFactory.newOutputFile(), spec, null);
+    }
+    return writerFactory.newPositionDeleteWriter(
+        fileFactory.newOutputFile(spec, dataFile.partition()), spec, dataFile.partition());
   }
 
   private static void deleteQuietly(Table table, DeleteFile file) {

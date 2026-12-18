@@ -145,6 +145,12 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final String TABLES_COMPACTION_MAX_REWRITE_BYTES_PROP =
       "iceberg.tables.compaction.max-rewrite-bytes";
   private static final String TABLES_COMPACTION_THREADS_PROP = "iceberg.tables.compaction.threads";
+  private static final String TABLES_EQ_DELETE_RESOLVER_ENABLED_PROP =
+      "iceberg.tables.equality-delete-resolver.enabled";
+  private static final String TABLES_EQ_DELETE_RESOLVER_THREADS_PROP =
+      "iceberg.tables.equality-delete-resolver.threads";
+  private static final String TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP =
+      "iceberg.tables.equality-delete-resolver.branch";
   private static final int TABLES_COMPACTION_THREADS_DEFAULT = 1;
 
   private static final String COORDINATOR_EXECUTOR_KEEP_ALIVE_TIMEOUT_MS =
@@ -398,6 +404,28 @@ public class IcebergSinkConfig extends AbstractConfig {
         ConfigDef.Range.atLeast(1),
         Importance.LOW,
         "Maximum bytes of data files to rewrite in a single compaction run");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_ENABLED_PROP,
+        ConfigDef.Type.BOOLEAN,
+        false,
+        Importance.LOW,
+        "Commit to the equality-delete-resolver branch, turn its equality deletes into position "
+            + "deletes after every commit, then fast-forward the commit branch (main by default), "
+            + "so readers never see an equality delete (BigQuery fails past 100k per data file)");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_THREADS_PROP,
+        ConfigDef.Type.INT,
+        8,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Threads the equality-delete resolver uses to scan data files' key columns");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP,
+        ConfigDef.Type.STRING,
+        "streamkap-ingest",
+        Importance.LOW,
+        "Branch the sink and the compactor commit to when the equality-delete resolver is enabled; "
+            + "created from the commit branch head when missing");
     configDef.define(
         TABLES_COMPACTION_THREADS_PROP,
         ConfigDef.Type.INT,
@@ -705,6 +733,18 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public int compactionThreads() {
     return getInt(TABLES_COMPACTION_THREADS_PROP);
+  }
+
+  public boolean equalityDeleteResolverEnabled() {
+    return getBoolean(TABLES_EQ_DELETE_RESOLVER_ENABLED_PROP);
+  }
+
+  public int equalityDeleteResolverThreads() {
+    return getInt(TABLES_EQ_DELETE_RESOLVER_THREADS_PROP);
+  }
+
+  public String equalityDeleteResolverBranch() {
+    return getString(TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP);
   }
 
   public JsonConverter jsonConverter() {

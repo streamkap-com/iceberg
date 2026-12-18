@@ -34,6 +34,9 @@ import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestReader;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
@@ -138,9 +141,9 @@ public class TestStreamkapEqualityDeleteVolume {
   }
 
   /**
-   * Same volume, interleaved keys (phase 1 even ids, phase 2 odd ids over the same range), the shape
-   * of random/UUID keys or parallel-snapshot chunks landing out of order: the key ranges overlap, so
-   * every phase-2 equality delete applies to the phase-1 data file.
+   * Same volume, interleaved keys (phase 1 even ids, phase 2 odd ids over the same range), the
+   * shape of random/UUID keys or parallel-snapshot chunks landing out of order: the key ranges
+   * overlap, so every phase-2 equality delete applies to the phase-1 data file.
    */
   @Test
   public void testInterleavedKeysApplyEveryEqualityDeleteToOlderFiles() {
@@ -157,6 +160,41 @@ public class TestStreamkapEqualityDeleteVolume {
     assertThat(sumSummary(table, "added-equality-deletes")).isEqualTo(2L * ROWS);
     assertThat(maxAppliedEqualityDeletes(table)).isGreaterThanOrEqualTo(ROWS);
     assertThat(maxAppliedEqualityDeletes(table)).isGreaterThan(BIGQUERY_EQ_DELETE_CAP);
+  }
+
+  /**
+   * The interleaved shape above, plus updates of old keys, with the equality-delete resolver on:
+   * the sink commits to the resolver branch, each commit's equality deletes become position
+   * deletes, then main fast-forwards. Readers of main see no equality-delete file at all, so
+   * BigQuery's 100k cap cannot be hit, and the rows are exact.
+   */
+  @Test
+  public void testResolverKeepsMainFreeOfEqualityDeletes() {
+    sendRange(0, 2L * ROWS, 2, "r");
+    context.startConnector(
+        connectorConfig(
+            ImmutableMap.of(
+                "iceberg.tables.equality-delete-resolver.enabled",
+                true,
+                "iceberg.tables.equality-delete-resolver.threads",
+                4)));
+    awaitTotalRecords(ROWS);
+
+    sendRange(1, 2L * ROWS, 2, "r");
+    sendRange(0, 2L * ROWS, 10, "u");
+    awaitTotalRecords(2L * ROWS + ROWS / 5);
+
+    Table table = catalog.loadTable(tableId);
+    report(table);
+
+    assertThat(table.snapshot("streamkap-ingest")).isNotNull();
+    assertThat(table.currentSnapshot().snapshotId())
+        .isEqualTo(table.snapshot("streamkap-ingest").snapshotId());
+    assertThat(liveEqualityDeleteFiles(table)).isZero();
+    assertThat(maxAppliedEqualityDeletes(table)).isZero();
+    List<Long> ids = readIds(table);
+    assertThat(ids).hasSize((int) (2L * ROWS));
+    assertThat(ids).doesNotHaveDuplicates();
   }
 
   /**
@@ -327,6 +365,24 @@ public class TestStreamkapEqualityDeleteVolume {
     return Lists.newArrayList(table.snapshots()).stream()
         .map(Snapshot::operation)
         .collect(Collectors.toList());
+  }
+
+  /** Equality-delete files live in the current snapshot, applied to anything or not. */
+  private static long liveEqualityDeleteFiles(Table table) {
+    long count = 0;
+    for (ManifestFile manifest : table.currentSnapshot().deleteManifests(table.io())) {
+      try (ManifestReader<DeleteFile> reader =
+          ManifestFiles.readDeleteManifest(manifest, table.io(), table.specs())) {
+        for (DeleteFile delete : reader) {
+          if (delete.content() == FileContent.EQUALITY_DELETES) {
+            count++;
+          }
+        }
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    }
+    return count;
   }
 
   /** Max over data files of the equality-delete rows a reader must apply to that file. */

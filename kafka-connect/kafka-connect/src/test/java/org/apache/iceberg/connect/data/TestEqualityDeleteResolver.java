@@ -124,6 +124,11 @@ public class TestEqualityDeleteResolver {
     assertThat(main.get(0L)).containsExactly("u0");
     assertThat(main.get(30L)).containsExactly("v30");
     assertThat(liveDeletes(table, FileContent.EQUALITY_DELETES)).isEmpty();
+    // unpartitioned: no empty partition segment in the path (S3-compatible stores reject "//")
+    assertThat(liveDeletes(table, FileContent.POSITION_DELETES))
+        .isNotEmpty()
+        .allSatisfy(
+            d -> assertThat(d.location().replaceFirst("^[a-z]+:/+", "/")).doesNotContain("//"));
   }
 
   @Test
