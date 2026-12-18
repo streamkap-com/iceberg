@@ -127,7 +127,12 @@ class SchemaUtils {
     updateTypes.forEach(update -> updateSchema.updateColumn(update.name(), update.type()));
     makeOptionals.forEach(update -> updateSchema.makeColumnOptional(update.name()));
     updateSchema.commit();
-    LOG.info("Schema for table {} updated with new columns", table.name());
+    LOG.info(
+        "Schema for table {} updated: added {}, type changes {}, made optional {}",
+        table.name(),
+        addColumns.stream().map(u -> u.key() + " " + u.type()).collect(Collectors.toList()),
+        updateTypes.stream().map(u -> u.name() + " -> " + u.type()).collect(Collectors.toList()),
+        makeOptionals.stream().map(MakeOptional::name).collect(Collectors.toList()));
   }
 
   private static boolean columnExists(org.apache.iceberg.Schema schema, AddColumn update) {

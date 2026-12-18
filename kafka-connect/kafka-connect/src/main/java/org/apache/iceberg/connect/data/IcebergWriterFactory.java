@@ -22,11 +22,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
@@ -39,6 +41,7 @@ import org.apache.iceberg.exceptions.ForbiddenException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTesting;
+import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types.StructType;
 import org.apache.iceberg.util.Tasks;
@@ -54,6 +57,8 @@ class IcebergWriterFactory {
 
   private final Catalog catalog;
   private final IcebergSinkConfig config;
+  // tables whose layout this task already logged; a replaced table has a new UUID and logs again
+  private final Set<UUID> loggedTables = Sets.newConcurrentHashSet();
 
   IcebergWriterFactory(Catalog catalog, IcebergSinkConfig config) {
     this.catalog = catalog;
@@ -76,6 +81,9 @@ class IcebergWriterFactory {
     }
 
     UUID tableUuid = table.uuid();
+    if (tableUuid == null || loggedTables.add(tableUuid)) {
+      LOG.info("Writing to table {}: {}", identifier, describe(table));
+    }
     if (tableUuid == null) {
       LOG.warn(
           "Table {} does not have a UUID, this may cause issues with commit coordination on table replace",
@@ -123,7 +131,13 @@ class IcebergWriterFactory {
                 result.set(
                     catalog.createTable(
                         identifier, schema, partitionSpec, config.autoCreateProps()));
+                LOG.info(
+                    "Created table {}: {}, properties {}",
+                    identifier,
+                    describe(result.get()),
+                    config.autoCreateProps());
               } catch (AlreadyExistsException e) {
+                LOG.info("Table {} was created concurrently, loading it", identifier);
                 result.set(catalog.loadTable(identifier));
               } catch (NoSuchNamespaceException e) {
                 // Some REST catalogs (e.g. Polaris) reject createTable if the namespace
@@ -140,6 +154,43 @@ class IcebergWriterFactory {
               }
             });
     return result.get();
+  }
+
+  /** One-line table layout for DDL logs: the facts that decide how the sink writes. */
+  static String describe(Table table) {
+    if (table == null) {
+      return "unknown";
+    }
+    try {
+      return describeLayout(table);
+    } catch (RuntimeException e) {
+      // a log line must never fail a write
+      return "layout unavailable (" + e + ")";
+    }
+  }
+
+  private static String describeLayout(Table table) {
+    String formatVersion;
+    try {
+      formatVersion = String.valueOf(TableUtil.formatVersion(table));
+    } catch (RuntimeException e) {
+      formatVersion = "unknown";
+    }
+    String spec =
+        table.spec().isUnpartitioned()
+            ? "unpartitioned"
+            : table.spec().fields().stream()
+                .map(f -> f.transform() + "(" + table.schema().findColumnName(f.sourceId()) + ")")
+                .collect(Collectors.joining(", ", "[", "]"));
+    return String.format(
+        Locale.ROOT,
+        "uuid %s, format v%s, partition spec %s, identifier fields %s, %d columns, location %s",
+        table.uuid(),
+        formatVersion,
+        spec,
+        table.schema().identifierFieldNames(),
+        table.schema().columns().size(),
+        table.location());
   }
 
   /**
