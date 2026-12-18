@@ -191,6 +191,8 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
     integrationImplementation libs.analyticsaccelerator.s3
     // Streamkap: org.apache.iceberg.connect.streamkap ITs read rows back with deletes applied
     integrationImplementation project(':iceberg-data')
+    // Streamkap: TestStreamkapWriterCloseLatency reads commit timings from the control topic events
+    integrationImplementation project(':iceberg-kafka-connect:iceberg-kafka-connect-events')
     integrationRuntimeOnly project(':iceberg-parquet')
     integrationRuntimeOnly libs.hadoop3.client
   }

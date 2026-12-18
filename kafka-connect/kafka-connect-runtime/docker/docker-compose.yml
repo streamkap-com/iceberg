@@ -120,6 +120,22 @@ services:
       CONNECT_PLUGIN_PATH: /test/kafka-connect
       CONNECT_BOOTSTRAP_SERVERS: kafka:9092
       CONNECT_OFFSET_FLUSH_INTERVAL_MS: 500
+      # Streamkap: the cp image default heap; the writer-close latency IT raises it for ~2k open writers
+      KAFKA_HEAP_OPTS: ${CONNECT_HEAP_OPTS:--Xms256M -Xmx2G}
+
+  # Streamkap: latency in front of the object store for TestStreamkapWriterCloseLatency, which points
+  # only the connector's S3 endpoint at it; opt in with COMPOSE_PROFILES=latency, so the default
+  # stack never pulls it
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    profiles:
+      - latency
+    depends_on:
+      object-store:
+        condition: service_healthy
+    hostname: toxiproxy
+    ports:
+      - 8474:8474
 
   # Streamkap: local-only notebook (image built by hand, not published); opt in with
   # `docker compose --profile notebook up`, so the integration tests never pull it
