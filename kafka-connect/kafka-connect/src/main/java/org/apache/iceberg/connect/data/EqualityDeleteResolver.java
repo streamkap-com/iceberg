@@ -23,6 +23,7 @@ import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -537,6 +538,7 @@ public class EqualityDeleteResolver {
     @Override
     public String toString() {
       return String.format(
+          Locale.ROOT,
           "equality-delete files=%d keys=%d, target data files=%d scanned rows=%d deleted rows=%d, position-delete files=%d, plan %d ms load %d ms scan %d ms commit %d ms",
           equalityDeleteFiles,
           deleteKeys,
