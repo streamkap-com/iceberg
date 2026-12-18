@@ -227,15 +227,7 @@ public class TableCompactor {
     }
 
     long swept = System.nanoTime();
-    if (filesRemoved == 0 && deleteFilesRemoved == 0) {
-      LOG.info(
-          "No files to compact for table {}, plan {} ms, sweep {} ms",
-          table.name(),
-          (planned - start) / 1_000_000,
-          (swept - rewritten) / 1_000_000);
-      return CompactionResult.EMPTY;
-    }
-
+    // expire on every check, not only after a rewrite: sink commits alone grow metadata.json
     int expiredSnapshots = 0;
     if (expireAfterCompaction) {
       try {
@@ -253,6 +245,15 @@ public class TableCompactor {
     }
 
     long done = System.nanoTime();
+    if (filesRemoved == 0 && deleteFilesRemoved == 0 && expiredSnapshots == 0) {
+      LOG.info(
+          "No files to compact for table {}, plan {} ms, sweep {} ms",
+          table.name(),
+          (planned - start) / 1_000_000,
+          (swept - rewritten) / 1_000_000);
+      return CompactionResult.EMPTY;
+    }
+
     LOG.info(
         "Compaction for table {} branch {} took {} ms: plan {} ms, rewrite and commit {} ms, sweep {} ms, expire {} ms",
         table.name(),
@@ -1155,7 +1156,7 @@ public class TableCompactor {
     }
 
     public boolean hasChanges() {
-      return filesRemoved > 0 || deleteFilesRemoved > 0;
+      return filesRemoved > 0 || deleteFilesRemoved > 0 || snapshotsExpired > 0;
     }
 
     @Override

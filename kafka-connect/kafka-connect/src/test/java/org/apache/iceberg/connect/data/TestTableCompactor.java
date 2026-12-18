@@ -539,6 +539,28 @@ public class TestTableCompactor {
   }
 
   @Test
+  public void testExpiresSnapshotsWhenNothingToCompact() throws IOException {
+    for (int batch = 0; batch < 3; batch++) {
+      writeRecords(batch * 10, 10);
+    }
+    long headBefore = table.currentSnapshot().snapshotId();
+
+    // 3 small files, below min-small-files 100, no deletes: no rewrite, no sweep
+    TableCompactor compactor =
+        new TableCompactor(512 * 1024 * 1024, 100, 100, true, 1, 50_000, 1000, Long.MAX_VALUE);
+    TableCompactor.CompactionResult result = compactor.compact(table, null);
+
+    assertThat(result.filesRemoved()).isZero();
+    assertThat(result.deleteFilesRemoved()).isZero();
+    assertThat(result.snapshotsExpired()).isEqualTo(2);
+    assertThat(result.hasChanges()).isTrue();
+    table.refresh();
+    assertThat(table.snapshots()).hasSize(1);
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(headBefore);
+    assertThat(countRecords()).isEqualTo(30);
+  }
+
+  @Test
   public void testOffsetsSurviveCompactionAndExpiry() throws IOException {
     String offsetsKey = "kafka.connect.offsets.control-iceberg.cg-control-test";
     upsertCommit(table, null, rows(0, 10), Map.of(offsetsKey, "{\"0\":1}"));
