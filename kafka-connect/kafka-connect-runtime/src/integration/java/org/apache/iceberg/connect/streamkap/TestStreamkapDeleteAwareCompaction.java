@@ -135,8 +135,8 @@ public class TestStreamkapDeleteAwareCompaction {
   }
 
   /**
-   * Contract 1: every data file counts as full size ({@code target-file-size-bytes=1}), so only
-   * the applied-equality-delete criterion can select the phase-1 file, which carries ROWS applied
+   * Contract 1: every data file counts as full size ({@code target-file-size-bytes=1}), so only the
+   * applied-equality-delete criterion can select the phase-1 file, which carries ROWS applied
    * equality deletes after phase 2.
    */
   @Test
@@ -157,8 +157,8 @@ public class TestStreamkapDeleteAwareCompaction {
   }
 
   /**
-   * Contract 1: the delete-file criterion. Three delete-only commits (10 keys each, spread over
-   * the key range so none is pruned by bounds) each add one delete file to the phase-1 file; with
+   * Contract 1: the delete-file criterion. Three delete-only commits (10 keys each, spread over the
+   * key range so none is pruned by bounds) each add one delete file to the phase-1 file; with
    * {@code delete-file-threshold=3} and an unreachable record threshold, the third one selects it.
    */
   @Test
@@ -261,8 +261,8 @@ public class TestStreamkapDeleteAwareCompaction {
    * Contract 3: exact row set after compaction, across three commits.
    *
    * <ul>
-   *   <li>commit A: insert + delete of key 1 and two versions of key 3 in the same commit
-   *       (position deletes)
+   *   <li>commit A: insert + delete of key 1 and two versions of key 3 in the same commit (position
+   *       deletes)
    *   <li>commit B: odd keys (equality deletes over the A file), update of keys 0 and 3, delete of
    *       key 2 (applied by the first compaction)
    *   <li>commit C: update of every odd key, update of key 3, delete of key 4, re-insert of key 2
@@ -315,8 +315,8 @@ public class TestStreamkapDeleteAwareCompaction {
 
   /**
    * Contract 4: updates and deletes keep flowing (one batch every ~2s, over several 5s commits)
-   * while compaction rewrites the files they apply to. Whatever the sink commits after a
-   * compaction started must still apply: final row set exact, nothing resurrected, no duplicates.
+   * while compaction rewrites the files they apply to. Whatever the sink commits after a compaction
+   * started must still apply: final row set exact, nothing resurrected, no duplicates.
    */
   @Test
   public void testDeletesCommittedWhileCompactingStillApply() throws InterruptedException {
@@ -390,11 +390,11 @@ public class TestStreamkapDeleteAwareCompaction {
   }
 
   /**
-   * Contract 5, commit recovery: the sink offsets in the snapshot summary are what stop a
-   * restarted coordinator from re-committing data files it already committed (crash between the
-   * table commit and the control-topic offset commit). Expiry must not drop them. The crash is
-   * simulated by deleting the coordinator's control-topic consumer group while the connector is
-   * stopped, so the restarted coordinator re-reads every past DataWritten event.
+   * Contract 5, commit recovery: the sink offsets in the snapshot summary are what stop a restarted
+   * coordinator from re-committing data files it already committed (crash between the table commit
+   * and the control-topic offset commit). Expiry must not drop them. The crash is simulated by
+   * deleting the coordinator's control-topic consumer group while the connector is stopped, so the
+   * restarted coordinator re-reads every past DataWritten event.
    */
   @Test
   public void testExpiryKeepsSinkOffsetsSoReplayedCommitsAreSkipped() {

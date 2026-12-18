@@ -19,8 +19,12 @@
 package org.apache.iceberg.connect.data;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,15 +32,25 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Random;
+import java.util.UUID;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.connect.IcebergSinkConfig;
+import org.apache.iceberg.connect.TableSinkConfig;
+import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.TaskWriter;
+import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
@@ -64,9 +78,11 @@ public class TestEqualityDeleteResolverPerf {
   private static final int COMMITS = envInt("PERF_COMMITS", 12);
   private static final int UPDATE_PCT = envInt("PERF_UPDATE_PCT", 5);
   private static final int THREADS = envInt("PERF_RESOLVE_THREADS", 8);
-  private static final String INGEST = "ingest";
+  static final String INGEST = "ingest";
+  // sink tasks per commit: 25k rows/s over ~10 tasks; also bounds each writer's in-memory key map
+  private static final int TASKS = envInt("PERF_TASKS", 10);
 
-  private static final Schema SCHEMA =
+  static final Schema SCHEMA =
       new Schema(
           ImmutableList.of(
               Types.NestedField.required(1, "id", Types.LongType.get()),
@@ -92,7 +108,9 @@ public class TestEqualityDeleteResolverPerf {
     List<String> report = Lists.newArrayList();
     report.add(
         String.format(
-            "params rows/commit=%d commits=%d update=%d%% resolve-threads=%d cpus=%d max-heap=%dMB",
+            "params rows/commit=%d tasks="
+                + TASKS
+                + " commits=%d update=%d%% resolve-threads=%d cpus=%d max-heap=%dMB",
             ROWS_PER_COMMIT,
             COMMITS,
             UPDATE_PCT,
@@ -107,62 +125,131 @@ public class TestEqualityDeleteResolverPerf {
                 PartitionSpec.builderFor(SCHEMA).day("date").build(),
                 ImmutableMap.of("format-version", "2"),
                 warehouse.getAbsolutePath() + "/transactions");
-    EqualityDeleteResolver resolver = new EqualityDeleteResolver(THREADS);
+    long expected = runWorstCase(table, ROWS_PER_COMMIT, COMMITS, UPDATE_PCT, THREADS, report);
+    finish(table, expected, report, reportFile);
+  }
+
+  /**
+   * Commits {@code commits} upsert cycles of {@code rowsPerCommit} rows, all dated today, {@code
+   * updatePct}% of them updates of older ids: each cycle writes to the ingest branch, resolves, and
+   * fast-forwards main. Rows are generated while writing, so heap stays flat. Returns the number of
+   * distinct ids, which main must read back.
+   */
+  static long runWorstCase(
+      Table table, int rowsPerCommit, int commits, int updatePct, int threads, List<String> report)
+      throws Exception {
+    EqualityDeleteResolver resolver = new EqualityDeleteResolver(threads);
     Random random = new Random(7);
     LocalDate today = LocalDate.of(2026, 12, 18);
     String description = "card purchase " + "x".repeat(80);
-    long nextId = 0;
-    long todayRows = 0;
+    // a key belongs to one sink task (Kafka partitions by key): task t owns ids = t mod TASKS
+    long[] issued = new long[TASKS];
 
-    for (int commit = 0; commit < COMMITS; commit++) {
-      List<Record> rows = Lists.newArrayListWithCapacity(ROWS_PER_COMMIT);
-      for (int i = 0; i < ROWS_PER_COMMIT; i++) {
-        boolean update = nextId > 0 && random.nextInt(100) < UPDATE_PCT;
-        long id = update ? (long) (random.nextDouble() * nextId) : nextId++;
-        Record row = GenericRecord.create(SCHEMA);
-        row.setField("id", id);
-        row.setField("date", today);
-        row.setField("account_id", id % 50_000);
-        row.setField("amount", java.math.BigDecimal.valueOf(random.nextInt(1_000_000), 2));
-        row.setField("status", update ? "posted" : "pending");
-        row.setField("description", description);
-        rows.add(row);
-      }
-
+    for (int commit = 0; commit < commits; commit++) {
       long t0 = System.nanoTime();
-      TestEqualityDeleteResolver.upsert(table, INGEST, rows);
+      long dataBytes =
+          upsertGenerated(
+              table,
+              rowsPerCommit,
+              task ->
+                  () -> {
+                    boolean update = issued[task] > 0 && random.nextInt(100) < updatePct;
+                    long slot =
+                        update ? (long) (random.nextDouble() * issued[task]) : issued[task]++;
+                    long id = slot * TASKS + task;
+                    Record row = GenericRecord.create(SCHEMA);
+                    row.setField("id", id);
+                    row.setField("date", today);
+                    row.setField("account_id", id % 50_000);
+                    row.setField(
+                        "amount", java.math.BigDecimal.valueOf(random.nextInt(1_000_000), 2));
+                    row.setField("status", update ? "posted" : "pending");
+                    row.setField("description", description);
+                    return row;
+                  });
       long written = System.nanoTime();
       EqualityDeleteResolver.Result result = resolver.resolve(table, INGEST);
       long resolved = System.nanoTime();
       table.manageSnapshots().fastForwardBranch(SnapshotRef.MAIN_BRANCH, INGEST).commit();
       long published = System.nanoTime();
-      todayRows = nextId;
 
       report.add(
           String.format(
-              "commit %d today-keys=%d write %.1fs -> resolve %.1fs (%.1fM id/s scanned) -> publish %d ms | %s",
+              "commit %d today-keys=%d write %.1fs (%.0f MB data+deletes) -> resolve %.1fs (%.1fM id/s scanned) -> publish %d ms | %s",
               commit,
-              todayRows,
+              java.util.Arrays.stream(issued).sum(),
               (written - t0) / 1e9,
+              dataBytes / 1048576.0,
               (resolved - written) / 1e9,
               result.scannedRows() / Math.max(1e-9, (resolved - written) / 1e9) / 1e6,
               (published - resolved) / 1_000_000,
               result));
       report.add("  main " + TestUpsertDayPartitionPerf.bigQueryLoad(table));
     }
+    return java.util.Arrays.stream(issued).sum();
+  }
 
+  /**
+   * One coordinator commit in upsert mode to the ingest branch: {@code TASKS} task writers (sink
+   * tasks) each write their share of the rows, all files go into one RowDelta; returns the bytes
+   * written. Each writer holds its commit's keys in memory, so rows per task bound the heap.
+   */
+  private static long upsertGenerated(
+      Table table,
+      int rows,
+      java.util.function.IntFunction<java.util.function.Supplier<Record>> rowsForTask)
+      throws IOException {
+    IcebergSinkConfig config = mock(IcebergSinkConfig.class);
+    when(config.tableConfig(any())).thenReturn(mock(TableSinkConfig.class));
+    when(config.writeProps()).thenReturn(ImmutableMap.of("write.format.default", "parquet"));
+    when(config.upsertModeEnabled()).thenReturn(true);
+    when(config.writerCloseThreads()).thenReturn(1);
+    long bytes = 0;
+    RowDelta rowDelta = table.newRowDelta().toBranch(INGEST);
+    int perTask = (rows + TASKS - 1) / TASKS;
+    for (int task = 0, written = 0; written < rows; task++) {
+      int taskRows = Math.min(perTask, rows - written);
+      TableReference ref = TableReference.of("cat", TableIdentifier.of("t"), UUID.randomUUID());
+      java.util.function.Supplier<Record> rowSupplier = rowsForTask.apply(task);
+      try (TaskWriter<Record> writer = RecordUtils.createTableWriter(table, ref, config)) {
+        for (int i = 0; i < taskRows; i++) {
+          writer.write(rowSupplier.get());
+        }
+        WriteResult result = writer.complete();
+        for (DataFile file : result.dataFiles()) {
+          rowDelta.addRows(file);
+          bytes += file.fileSizeInBytes();
+        }
+        for (DeleteFile file : result.deleteFiles()) {
+          rowDelta.addDeletes(file);
+          bytes += file.fileSizeInBytes();
+        }
+      }
+      written += taskRows;
+    }
+    rowDelta.commit();
+    return bytes;
+  }
+
+  /** Reads main back, checks the row count, writes the report. */
+  static void finish(Table table, long expected, List<String> report, Path reportFile)
+      throws IOException {
+    long t0 = System.nanoTime();
     long count = 0;
+    table.refresh();
     try (CloseableIterable<Record> rows = IcebergGenerics.read(table).select("id").build()) {
       for (Record ignored : rows) {
         count++;
       }
     }
-    report.add(String.format("verify main rows=%d expected=%d", count, nextId));
-
+    report.add(
+        String.format(
+            "verify main rows=%d expected=%d (%.1fs)",
+            count, expected, (System.nanoTime() - t0) / 1e9));
     Files.write(reportFile, report, StandardCharsets.UTF_8);
     report.forEach(System.out::println);
     System.out.println("report " + reportFile);
-    assertThat(count).isEqualTo(nextId);
+    assertThat(count).isEqualTo(expected);
   }
 
   private static int envInt(String name, int defaultValue) {
