@@ -47,6 +47,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.connect.IcebergSinkConfig;
+import org.apache.iceberg.connect.data.TableCompactor;
 import org.apache.iceberg.connect.events.CommitComplete;
 import org.apache.iceberg.connect.events.CommitToTable;
 import org.apache.iceberg.connect.events.DataWritten;
@@ -54,7 +55,6 @@ import org.apache.iceberg.connect.events.Event;
 import org.apache.iceberg.connect.events.StartCommit;
 import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.exceptions.NoSuchTableException;
-import org.apache.iceberg.connect.data.TableCompactor;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Streams;
 import org.apache.iceberg.relocated.com.google.common.util.concurrent.ThreadFactoryBuilder;
@@ -122,7 +122,11 @@ class Coordinator extends Channel {
               config.compactionMinSmallFiles(),
               config.compactionMaxFilesPerRun(),
               config.compactionExpireSnapshots(),
-              config.compactionRetainLast());
+              config.compactionRetainLast(),
+              config.compactionEqualityDeleteRecordThreshold(),
+              config.compactionDeleteFileThreshold(),
+              config.compactionMaxRewriteBytes(),
+              config.compactionThreads());
       this.compactionCommitThreshold = config.compactionCommitThreshold();
     } else {
       this.compactor = null;

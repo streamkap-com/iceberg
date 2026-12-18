@@ -104,6 +104,32 @@ public class TestIcebergSinkConfig {
   }
 
   @Test
+  public void testCompactionThreads() {
+    Map<String, String> props =
+        ImmutableMap.of(
+            "topics", "source-topic",
+            "iceberg.catalog.type", "rest",
+            "iceberg.tables", "db.landing");
+    assertThat(new IcebergSinkConfig(props).compactionThreads()).isEqualTo(1);
+
+    Map<String, String> withThreads =
+        ImmutableMap.<String, String>builder()
+            .putAll(props)
+            .put("iceberg.tables.compaction.threads", "8")
+            .build();
+    assertThat(new IcebergSinkConfig(withThreads).compactionThreads()).isEqualTo(8);
+
+    Map<String, String> zeroThreads =
+        ImmutableMap.<String, String>builder()
+            .putAll(props)
+            .put("iceberg.tables.compaction.threads", "0")
+            .build();
+    assertThatThrownBy(() -> new IcebergSinkConfig(zeroThreads))
+        .isInstanceOf(ConfigException.class)
+        .hasMessageContaining("iceberg.tables.compaction.threads");
+  }
+
+  @Test
   public void testHardDeleteCustomField() {
     Map<String, String> props =
         ImmutableMap.<String, String>builder()

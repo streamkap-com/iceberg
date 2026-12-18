@@ -123,22 +123,33 @@ public class TestStreamkapCompaction {
         .atMost(Duration.ofSeconds(60))
         .pollInterval(Duration.ofSeconds(1))
         .until(() -> catalog.tableExists(tableId) && snapshots().size() >= 1);
-    assertThat(operations()).doesNotContain(DataOperations.REPLACE);
-    // baseline before any compaction: deletes are applied at read time (merge-on-read)
+    // baseline: deletes applied at read time (merge-on-read), or already by a delete-aware
+    // compaction of the phase-1 file (its position deletes and dangling equality deletes)
     Map<Long, List<String>> beforeCompaction = readRows();
     assertThat(beforeCompaction).doesNotContainKey(10L);
     assertThat(beforeCompaction.get(20L)).containsExactly("v3");
     assertThat(beforeCompaction.keySet()).containsExactlyInAnyOrder(1L, 2L, 3L, 4L, 20L);
 
     // phase 2: a second data file (compaction needs 2 small files) and a delete across commits
+    long phase1Commit = latestSinkCommitSeq();
     send(5, "e", false);
     send(1, "a", true);
     producer.flush();
 
+    // a compaction after the phase-2 sink commit, not one of phase 1
     Awaitility.await()
         .atMost(Duration.ofSeconds(90))
         .pollInterval(Duration.ofSeconds(1))
-        .until(() -> operations().contains(DataOperations.REPLACE));
+        .until(
+            () -> {
+              long phase2Commit = latestSinkCommitSeq();
+              return phase2Commit > phase1Commit
+                  && snapshots().stream()
+                      .anyMatch(
+                          s ->
+                              DataOperations.REPLACE.equals(s.operation())
+                                  && s.sequenceNumber() > phase2Commit);
+            });
 
     Map<Long, List<String>> rows = readRows();
     assertThat(rows).doesNotContainKey(10L); // same-commit delete stays applied
@@ -194,8 +205,13 @@ public class TestStreamkapCompaction {
     return Lists.newArrayList(catalog.loadTable(tableId).snapshots());
   }
 
-  private List<String> operations() {
-    return snapshots().stream().map(Snapshot::operation).collect(Collectors.toList());
+  /** Sequence number of the newest sink (non-compaction) commit. */
+  private long latestSinkCommitSeq() {
+    return snapshots().stream()
+        .filter(s -> !DataOperations.REPLACE.equals(s.operation()))
+        .mapToLong(Snapshot::sequenceNumber)
+        .max()
+        .orElse(0);
   }
 
   private Map<Long, List<String>> readRows() {

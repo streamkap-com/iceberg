@@ -20,56 +20,150 @@ package org.apache.iceberg.connect.data;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.ExpireSnapshots;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotAncestryValidator;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
+import org.apache.iceberg.actions.RewriteFileGroup;
+import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
+import org.apache.iceberg.data.BaseDeleteLoader;
 import org.apache.iceberg.data.DeleteFilter;
+import org.apache.iceberg.data.DeleteLoader;
 import org.apache.iceberg.data.GenericDeleteFilter;
 import org.apache.iceberg.data.GenericFileWriterFactory;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IdentityPartitionConverters;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.exceptions.CleanableFailure;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.formats.ReadBuilder;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.FileWriterFactory;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.TaskWriter;
 import org.apache.iceberg.io.UnpartitionedWriter;
 import org.apache.iceberg.io.WriteResult;
-import org.apache.iceberg.util.PartitionUtil;
-import org.apache.iceberg.util.StructLikeWrapper;
+import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
+import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
-import org.apache.iceberg.util.PropertyUtil;
+import org.apache.iceberg.relocated.com.google.common.collect.Sets;
+import org.apache.iceberg.util.PartitionUtil;
+import org.apache.iceberg.util.SnapshotUtil;
+import org.apache.iceberg.util.Tasks;
+import org.apache.iceberg.util.ThreadPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Lightweight in-connector compaction that merges small data files into larger ones using the
- * Iceberg read/write APIs and atomic {@link RewriteFiles} commit.
+ * In-connector, delete-aware compaction. Plans with core {@link BinPackRewriteFilePlanner} on the
+ * commit branch, rewrites each file group through {@link GenericDeleteFilter} (so position and
+ * equality deletes are applied), and commits one {@link RewriteFiles} that also drops the delete
+ * files left dangling by the rewrite. A dangling-delete sweep follows on the same branch.
  */
 public class TableCompactor {
 
   private static final Logger LOG = LoggerFactory.getLogger(TableCompactor.class);
+
+  /** Summary keys the coordinator walks snapshot ancestry for to recover committed offsets. */
+  static final String OFFSETS_SUMMARY_PREFIX = "kafka.connect.offsets.";
+
+  public static final long EQUALITY_DELETE_RECORD_THRESHOLD_DEFAULT = 50_000L;
+  public static final int DELETE_FILE_THRESHOLD_DEFAULT = 1_000;
+  public static final long MAX_REWRITE_BYTES_DEFAULT = Long.MAX_VALUE;
+
+  private static final long MAX_FILE_GROUP_SIZE_BYTES = 2L * 1024 * 1024 * 1024;
+  private static final int FILE_GROUP_TARGET_FILES = 8;
+  private static final long DELETE_CACHE_MAX_BYTES = 128L * 1024 * 1024;
 
   private final long targetFileSizeBytes;
   private final int minSmallFiles;
   private final int maxFilesPerCompaction;
   private final boolean expireAfterCompaction;
   private final int retainLastSnapshots;
+  private final long equalityDeleteRecordThreshold;
+  private final int deleteFileThreshold;
+  private final long maxRewriteBytes;
+  private final int threads;
+
+  public TableCompactor(
+      long targetFileSizeBytes,
+      int minSmallFiles,
+      int maxFilesPerCompaction,
+      boolean expireAfterCompaction,
+      int retainLastSnapshots,
+      long equalityDeleteRecordThreshold,
+      int deleteFileThreshold,
+      long maxRewriteBytes) {
+    this(
+        targetFileSizeBytes,
+        minSmallFiles,
+        maxFilesPerCompaction,
+        expireAfterCompaction,
+        retainLastSnapshots,
+        equalityDeleteRecordThreshold,
+        deleteFileThreshold,
+        maxRewriteBytes,
+        1);
+  }
+
+  /**
+   * @param threads file groups rewritten at once; 1 rewrites them one after another on the calling
+   *     thread with no pool, above 1 a pool of that many threads lives for one run
+   */
+  public TableCompactor(
+      long targetFileSizeBytes,
+      int minSmallFiles,
+      int maxFilesPerCompaction,
+      boolean expireAfterCompaction,
+      int retainLastSnapshots,
+      long equalityDeleteRecordThreshold,
+      int deleteFileThreshold,
+      long maxRewriteBytes,
+      int threads) {
+    Preconditions.checkArgument(
+        threads >= 1, "Invalid compaction threads: %s (must be >= 1)", threads);
+    this.threads = threads;
+    this.targetFileSizeBytes = targetFileSizeBytes;
+    this.minSmallFiles = minSmallFiles;
+    this.maxFilesPerCompaction = maxFilesPerCompaction;
+    this.expireAfterCompaction = expireAfterCompaction;
+    this.retainLastSnapshots = retainLastSnapshots;
+    this.equalityDeleteRecordThreshold = equalityDeleteRecordThreshold;
+    this.deleteFileThreshold = deleteFileThreshold;
+    this.maxRewriteBytes = maxRewriteBytes;
+  }
 
   public TableCompactor(
       long targetFileSizeBytes,
@@ -77,21 +171,25 @@ public class TableCompactor {
       int maxFilesPerCompaction,
       boolean expireAfterCompaction,
       int retainLastSnapshots) {
-    this.targetFileSizeBytes = targetFileSizeBytes;
-    this.minSmallFiles = minSmallFiles;
-    this.maxFilesPerCompaction = maxFilesPerCompaction;
-    this.expireAfterCompaction = expireAfterCompaction;
-    this.retainLastSnapshots = retainLastSnapshots;
+    this(
+        targetFileSizeBytes,
+        minSmallFiles,
+        maxFilesPerCompaction,
+        expireAfterCompaction,
+        retainLastSnapshots,
+        EQUALITY_DELETE_RECORD_THRESHOLD_DEFAULT,
+        DELETE_FILE_THRESHOLD_DEFAULT,
+        MAX_REWRITE_BYTES_DEFAULT);
   }
 
-  public TableCompactor(
-      long targetFileSizeBytes, int minSmallFiles, int maxFilesPerCompaction) {
+  public TableCompactor(long targetFileSizeBytes, int minSmallFiles, int maxFilesPerCompaction) {
     this(targetFileSizeBytes, minSmallFiles, maxFilesPerCompaction, false, 1);
   }
 
   /**
-   * Compact small data files in the given table. Files smaller than {@code targetFileSizeBytes} are
-   * grouped by partition and rewritten into larger files.
+   * Compact the given table on the given branch: rewrite the file groups the planner selects (small
+   * files, files with too many deletes), drop the delete files that become dangling, then sweep any
+   * other dangling delete files and optionally expire snapshots.
    *
    * @param table the Iceberg table to compact
    * @param branch optional branch name (null for main)
@@ -100,75 +198,35 @@ public class TableCompactor {
   public CompactionResult compact(Table table, String branch) {
     table.refresh();
 
-    List<FileScanTask> smallFiles = findSmallFiles(table);
-    if (smallFiles.size() < minSmallFiles) {
-      LOG.debug(
-          "Table {} has {} small files, below threshold of {}. Skipping compaction.",
+    CompactionPlan plan = plan(table, branch);
+    int filesRemoved = 0;
+    int filesAdded = 0;
+    int deleteFilesRemoved = 0;
+    if (plan.hasWork()) {
+      filesAdded = execute(table, branch, plan).size();
+      filesRemoved = plan.rewrittenFileCount();
+      deleteFilesRemoved = plan.danglingDeletes().size();
+      LOG.info(
+          "Compaction complete for table {}: merged {} files into {} files, removed {} deletes",
           table.name(),
-          smallFiles.size(),
-          minSmallFiles);
+          filesRemoved,
+          filesAdded,
+          deleteFilesRemoved);
+    }
+
+    try {
+      deleteFilesRemoved += removeDanglingDeletes(table, branch);
+    } catch (Exception e) {
+      LOG.warn(
+          "Dangling delete sweep failed for table {}, will retry on next compaction cycle",
+          table.name(),
+          e);
+    }
+
+    if (filesRemoved == 0 && deleteFilesRemoved == 0) {
+      LOG.debug("No files to compact for table {}", table.name());
       return CompactionResult.EMPTY;
     }
-
-    // Limit the number of files per compaction to bound memory/time
-    if (smallFiles.size() > maxFilesPerCompaction) {
-      smallFiles = smallFiles.subList(0, maxFilesPerCompaction);
-    }
-
-    LOG.info(
-        "Starting compaction for table {}: {} small files to merge (target size: {} bytes)",
-        table.name(),
-        smallFiles.size(),
-        targetFileSizeBytes);
-
-    // Group files by partition for correct rewriting
-    Map<StructLikeWrapper, List<FileScanTask>> byPartition =
-        groupByPartition(table, smallFiles);
-
-    List<DataFile> filesToDelete = new ArrayList<>();
-    List<DataFile> filesToAdd = new ArrayList<>();
-
-    for (Map.Entry<StructLikeWrapper, List<FileScanTask>> entry : byPartition.entrySet()) {
-      List<FileScanTask> partitionFiles = entry.getValue();
-
-      if (partitionFiles.size() < 2) {
-        continue;
-      }
-
-      List<DataFile> oldFiles =
-          partitionFiles.stream().map(FileScanTask::file).collect(Collectors.toList());
-
-      List<DataFile> newFiles = rewriteFiles(table, partitionFiles);
-
-      filesToDelete.addAll(oldFiles);
-      filesToAdd.addAll(newFiles);
-    }
-
-    if (filesToDelete.isEmpty()) {
-      LOG.info("No files to compact for table {}", table.name());
-      return CompactionResult.EMPTY;
-    }
-
-    // Atomic swap: delete old small files, add new compacted files
-    long snapshotId = table.currentSnapshot() != null ? table.currentSnapshot().snapshotId() : -1;
-
-    RewriteFiles rewrite = table.newRewrite();
-    if (branch != null) {
-      rewrite.toBranch(branch);
-    }
-    if (snapshotId > 0) {
-      rewrite.validateFromSnapshot(snapshotId);
-    }
-
-    filesToDelete.forEach(rewrite::deleteFile);
-    filesToAdd.forEach(rewrite::addFile);
-    rewrite.commit();
-
-    LOG.info(
-        "Compaction complete for table {}: merged {} files into {} files",
-        table.name(),
-        filesToDelete.size(),
-        filesToAdd.size());
 
     int expiredSnapshots = 0;
     if (expireAfterCompaction) {
@@ -183,40 +241,370 @@ public class TableCompactor {
       }
     }
 
-    return new CompactionResult(filesToDelete.size(), filesToAdd.size(), expiredSnapshots);
+    return new CompactionResult(filesRemoved, filesAdded, deleteFilesRemoved, expiredSnapshots);
   }
 
-  List<FileScanTask> findSmallFiles(Table table) {
-    List<FileScanTask> smallFiles = Lists.newArrayList();
-    try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
-      for (FileScanTask task : tasks) {
-        if (task.file().fileSizeInBytes() < targetFileSizeBytes) {
-          smallFiles.add(task);
+  /** Plans the rewrite on the branch head: selected groups, in budget order, and their deletes. */
+  CompactionPlan plan(Table table, String branch) {
+    Snapshot start = branchHead(table, branch);
+    if (start == null) {
+      return CompactionPlan.EMPTY;
+    }
+
+    DeleteAwarePlanner planner =
+        new DeleteAwarePlanner(
+            table, start.snapshotId(), targetFileSizeBytes, equalityDeleteRecordThreshold);
+    planner.init(plannerOptions());
+
+    List<RewriteFileGroup> candidates;
+    try (CloseableIterable<RewriteFileGroup> groups = planner.plan().groups()) {
+      candidates = Lists.newArrayList(groups);
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to plan compaction", e);
+    }
+
+    List<RewriteFileGroup> selected = applyBudget(candidates);
+    Set<DeleteFile> dangling =
+        danglingAfterRewrite(planner.scannedTasks(), selected, start.sequenceNumber());
+    return new CompactionPlan(start, selected, dangling, latestOffsets(table, start));
+  }
+
+  /** Rewrites the planned groups and commits them in one {@link RewriteFiles} on the branch. */
+  List<DataFile> execute(Table table, String branch, CompactionPlan plan) {
+    List<DataFile> addedFiles = Lists.newArrayList();
+    DeleteLoader deleteLoader =
+        new CachingDeleteLoader(table.io()::newInputFile, DELETE_CACHE_MAX_BYTES);
+    try {
+      if (threads > 1 && plan.groups().size() > 1) {
+        addedFiles.addAll(rewriteInParallel(table, plan.groups(), deleteLoader));
+      } else {
+        for (RewriteFileGroup group : plan.groups()) {
+          addedFiles.addAll(rewriteFiles(table, group, deleteLoader));
         }
       }
+    } catch (RuntimeException e) {
+      deleteQuietly(table, addedFiles);
+      throw e;
+    }
+
+    Snapshot start = plan.startSnapshot();
+    // New files keep the starting sequence number: equality deletes committed after the start
+    // still apply to them, and the commit does not conflict with concurrent equality deletes.
+    RewriteFiles rewrite =
+        table
+            .newRewrite()
+            .validateFromSnapshot(start.snapshotId())
+            .dataSequenceNumber(start.sequenceNumber());
+    plan.groups().forEach(group -> group.rewrittenFiles().forEach(rewrite::deleteFile));
+    addedFiles.forEach(rewrite::addFile);
+    plan.danglingDeletes().forEach(rewrite::deleteFile);
+    carryOffsets(rewrite, plan.offsets());
+    if (branch != null) {
+      rewrite.toBranch(branch);
+    }
+
+    try {
+      rewrite.commit();
+    } catch (CommitStateUnknownException e) {
+      LOG.error(
+          "Commit state unknown for compaction of table {}, keeping written files",
+          table.name(),
+          e);
+      throw e;
+    } catch (RuntimeException e) {
+      if (e instanceof CleanableFailure) {
+        deleteQuietly(table, addedFiles);
+      }
+      throw e;
+    }
+
+    return addedFiles;
+  }
+
+  private Map<String, String> plannerOptions() {
+    long maxGroupSize =
+        Math.max(
+            targetFileSizeBytes,
+            Math.min(
+                MAX_FILE_GROUP_SIZE_BYTES,
+                targetFileSizeBytes > MAX_FILE_GROUP_SIZE_BYTES / FILE_GROUP_TARGET_FILES
+                    ? MAX_FILE_GROUP_SIZE_BYTES
+                    : targetFileSizeBytes * FILE_GROUP_TARGET_FILES));
+    // Only sets the output roll size (target + 0.5 * (max - target), i.e. 1.4x target) and keeps
+    // max > target so init accepts any target >= 1; oversized files are never selected by size,
+    // see DeleteAwarePlanner#outsideDesiredFileSizeRange.
+    long maxFileSize =
+        Math.max(
+            targetFileSizeBytes + 1,
+            (long) (targetFileSizeBytes * SizeBasedFileRewritePlanner.MAX_FILE_SIZE_DEFAULT_RATIO));
+    return ImmutableMap.of(
+        SizeBasedFileRewritePlanner.TARGET_FILE_SIZE_BYTES,
+        String.valueOf(targetFileSizeBytes),
+        SizeBasedFileRewritePlanner.MAX_FILE_SIZE_BYTES,
+        String.valueOf(maxFileSize),
+        SizeBasedFileRewritePlanner.MIN_INPUT_FILES,
+        String.valueOf(Math.max(1, minSmallFiles)),
+        SizeBasedFileRewritePlanner.MAX_FILE_GROUP_SIZE_BYTES,
+        String.valueOf(maxGroupSize),
+        BinPackRewriteFilePlanner.DELETE_FILE_THRESHOLD,
+        String.valueOf(Math.max(0, deleteFileThreshold)));
+  }
+
+  /**
+   * Orders groups by applied equality-delete rows, highest first, then takes whole groups (files
+   * within a group in the same order) until {@code maxFilesPerCompaction} or {@code
+   * maxRewriteBytes} is reached. The first file always fits so one oversized file cannot stall.
+   */
+  List<RewriteFileGroup> applyBudget(List<RewriteFileGroup> groups) {
+    List<RewriteFileGroup> ordered = Lists.newArrayList(groups);
+    ordered.sort(Comparator.comparingLong(TableCompactor::groupEqualityDeleteRecords).reversed());
+
+    List<RewriteFileGroup> selected = Lists.newArrayList();
+    int files = 0;
+    long bytes = 0;
+    for (RewriteFileGroup group : ordered) {
+      List<FileScanTask> tasks = Lists.newArrayList(group.fileScanTasks());
+      tasks.sort(
+          Comparator.comparingLong((FileScanTask task) -> equalityDeleteRecords(task)).reversed());
+      List<FileScanTask> taken = Lists.newArrayList();
+      for (FileScanTask task : tasks) {
+        boolean fits = files == 0 || bytes + task.length() <= maxRewriteBytes;
+        if (files >= maxFilesPerCompaction || !fits) {
+          break;
+        }
+        taken.add(task);
+        files++;
+        bytes += task.length();
+      }
+
+      if (taken.size() == tasks.size()) {
+        selected.add(group);
+      } else {
+        if (taken.size() > 1 || (taken.size() == 1 && !taken.get(0).deletes().isEmpty())) {
+          selected.add(
+              new RewriteFileGroup(
+                  group.info(),
+                  taken,
+                  group.outputSpecId(),
+                  group.maxOutputFileSize(),
+                  group.inputSplitSize(),
+                  group.expectedOutputFiles()));
+        }
+        break;
+      }
+    }
+
+    return selected;
+  }
+
+  /**
+   * Delete files (data sequence number at or below the start snapshot's) that only rewritten data
+   * files reference. After the rewrite no live data file needs them: the new files carry the
+   * starting sequence number, which no such delete applies to.
+   */
+  static Set<DeleteFile> danglingAfterRewrite(
+      List<FileScanTask> scannedTasks, List<RewriteFileGroup> selected, long startSequenceNumber) {
+    Set<String> rewritten = Sets.newHashSet();
+    selected.forEach(
+        group -> group.fileScanTasks().forEach(task -> rewritten.add(task.file().location())));
+
+    Set<String> referencedByKept = Sets.newHashSet();
+    Map<String, DeleteFile> candidates = Maps.newLinkedHashMap();
+    for (FileScanTask task : scannedTasks) {
+      boolean isRewritten = rewritten.contains(task.file().location());
+      for (DeleteFile delete : task.deletes()) {
+        if (isRewritten) {
+          candidates.putIfAbsent(deleteFileKey(delete), delete);
+        } else {
+          referencedByKept.add(deleteFileKey(delete));
+        }
+      }
+    }
+
+    candidates.keySet().removeAll(referencedByKept);
+    return candidates.values().stream()
+        .filter(
+            delete ->
+                delete.dataSequenceNumber() != null
+                    && delete.dataSequenceNumber() <= startSequenceNumber)
+        .collect(Collectors.toCollection(Sets::newLinkedHashSet));
+  }
+
+  /**
+   * Removes delete files no live data file on the branch head references, ported from upstream core
+   * {@code RemoveDanglingDeleteFilesAction}. The commit is valid only if the branch head is still
+   * the scanned snapshot; it runs on the coordinator thread, so no sink commit intervenes.
+   */
+  int removeDanglingDeletes(Table table, String branch) {
+    table.refresh();
+    Snapshot head = branchHead(table, branch);
+    if (head == null) {
+      return 0;
+    }
+
+    List<ManifestFile> deleteManifests = head.deleteManifests(table.io());
+    if (deleteManifests.isEmpty()) {
+      return 0;
+    }
+
+    Set<String> referenced = Sets.newHashSet();
+    try (CloseableIterable<FileScanTask> tasks =
+        table.newScan().useSnapshot(head.snapshotId()).planFiles()) {
+      for (FileScanTask task : tasks) {
+        task.deletes().forEach(delete -> referenced.add(deleteFileKey(delete)));
+      }
     } catch (IOException e) {
-      throw new UncheckedIOException("Failed to scan files for compaction", e);
+      throw new UncheckedIOException("Failed to scan table for dangling deletes", e);
     }
-    return smallFiles;
+
+    List<DeleteFile> dangling = Lists.newArrayList();
+    for (ManifestFile manifest : deleteManifests) {
+      try (ManifestReader<DeleteFile> reader =
+          ManifestFiles.readDeleteManifest(manifest, table.io(), table.specs())) {
+        for (DeleteFile delete : reader) {
+          if (!referenced.contains(deleteFileKey(delete))) {
+            dangling.add(delete);
+          }
+        }
+      } catch (IOException e) {
+        throw new UncheckedIOException("Failed to read delete manifest " + manifest.path(), e);
+      }
+    }
+
+    if (dangling.isEmpty()) {
+      return 0;
+    }
+
+    long headId = head.snapshotId();
+    RewriteFiles rewrite =
+        table
+            .newRewrite()
+            .validateFromSnapshot(headId)
+            .validateWith(
+                new SnapshotAncestryValidator() {
+                  @Override
+                  public boolean validate(Iterable<Snapshot> baseSnapshots) {
+                    Iterator<Snapshot> it = baseSnapshots.iterator();
+                    return it.hasNext() && it.next().snapshotId() == headId;
+                  }
+
+                  @Override
+                  public String errorMessage() {
+                    return "Cannot remove dangling deletes: branch head moved from " + headId;
+                  }
+                });
+    dangling.forEach(rewrite::deleteFile);
+    latestOffsets(table, head).forEach(rewrite::set);
+    if (branch != null) {
+      rewrite.toBranch(branch);
+    }
+    rewrite.commit();
+
+    LOG.info("Removed {} dangling delete files from table {}", dangling.size(), table.name());
+    return dangling.size();
   }
 
-  private Map<StructLikeWrapper, List<FileScanTask>> groupByPartition(
-      Table table, List<FileScanTask> files) {
-    StructLikeWrapper template = StructLikeWrapper.forType(table.spec().partitionType());
-    Map<StructLikeWrapper, List<FileScanTask>> grouped = Maps.newHashMap();
-    for (FileScanTask task : files) {
-      StructLikeWrapper key = template.copyFor(task.file().partition());
-      grouped.computeIfAbsent(key, k -> new ArrayList<>()).add(task);
-    }
-    return grouped;
+  /**
+   * Copies the coordinator's offsets summary properties onto a compaction snapshot, so the newest
+   * snapshot always carries them and snapshot expiry cannot drop every ancestor that has them. The
+   * validator rejects the commit if any carried offsets moved since planning.
+   */
+  private static void carryOffsets(RewriteFiles rewrite, Map<String, String> offsets) {
+    offsets.forEach(rewrite::set);
+    rewrite.validateWith(
+        new SnapshotAncestryValidator() {
+          @Override
+          public boolean validate(Iterable<Snapshot> baseSnapshots) {
+            Map<String, String> current = latestOffsets(baseSnapshots);
+            return offsets.equals(Maps.filterKeys(current, offsets::containsKey));
+          }
+
+          @Override
+          public String errorMessage() {
+            return "Cannot commit compaction, sink offsets changed since planning";
+          }
+        });
   }
 
-  private List<DataFile> rewriteFiles(Table table, List<FileScanTask> fileScanTasks) {
+  private static Map<String, String> latestOffsets(Table table, Snapshot snapshot) {
+    return latestOffsets(SnapshotUtil.ancestorsOf(snapshot.snapshotId(), table::snapshot));
+  }
+
+  /** The newest value of every offsets summary property along the given ancestry. */
+  static Map<String, String> latestOffsets(Iterable<Snapshot> ancestry) {
+    Map<String, String> offsets = Maps.newHashMap();
+    for (Snapshot snapshot : ancestry) {
+      if (snapshot == null) {
+        continue;
+      }
+      snapshot.summary().entrySet().stream()
+          .filter(entry -> entry.getKey().startsWith(OFFSETS_SUMMARY_PREFIX))
+          .forEach(entry -> offsets.putIfAbsent(entry.getKey(), entry.getValue()));
+    }
+    return offsets;
+  }
+
+  private static Snapshot branchHead(Table table, String branch) {
+    return branch == null ? table.currentSnapshot() : table.snapshot(branch);
+  }
+
+  private static String deleteFileKey(DeleteFile delete) {
+    // DVs share a Puffin file; the content offset tells them apart
+    return delete.location() + "@" + delete.contentOffset();
+  }
+
+  static long equalityDeleteRecords(FileScanTask task) {
+    return task.deletes().stream()
+        .filter(delete -> delete.content() == FileContent.EQUALITY_DELETES)
+        .mapToLong(DeleteFile::recordCount)
+        .sum();
+  }
+
+  private static long groupEqualityDeleteRecords(RewriteFileGroup group) {
+    return group.fileScanTasks().stream().mapToLong(TableCompactor::equalityDeleteRecords).sum();
+  }
+
+  private static void deleteQuietly(Table table, List<DataFile> files) {
+    Tasks.foreach(files)
+        .noRetry()
+        .suppressFailureWhenFinished()
+        .onFailure((file, exc) -> LOG.warn("Failed to delete: {}", file.location(), exc))
+        .run(file -> table.io().deleteFile(file.location()));
+  }
+
+  /**
+   * Rewrites the groups on a pool created for this run and shut down after it, so no thread
+   * outlives the run. After the first failure no new group starts; the files of the groups that
+   * finished are deleted and the failure is rethrown.
+   */
+  private List<DataFile> rewriteInParallel(
+      Table table, List<RewriteFileGroup> groups, DeleteLoader deleteLoader) {
+    List<DataFile> added = Collections.synchronizedList(Lists.newArrayList());
+    ExecutorService pool =
+        ThreadPools.newFixedThreadPool("iceberg-compact", Math.min(threads, groups.size()));
+    try {
+      Tasks.foreach(groups)
+          .executeWith(pool)
+          .stopOnFailure()
+          .throwFailureWhenFinished()
+          .run(group -> added.addAll(rewriteFiles(table, group, deleteLoader)));
+    } catch (RuntimeException e) {
+      deleteQuietly(table, Lists.newArrayList(added));
+      throw e;
+    } finally {
+      pool.shutdownNow();
+    }
+    return Lists.newArrayList(added);
+  }
+
+  private List<DataFile> rewriteFiles(
+      Table table, RewriteFileGroup group, DeleteLoader deleteLoader) {
     Map<String, String> tableProps = Maps.newHashMap(table.properties());
     String formatStr =
         tableProps.getOrDefault(
             TableProperties.DEFAULT_FILE_FORMAT, TableProperties.DEFAULT_FILE_FORMAT_DEFAULT);
     FileFormat format = FileFormat.fromString(formatStr);
+    PartitionSpec spec = table.specs().get(group.outputSpecId());
 
     FileWriterFactory<Record> writerFactory =
         new GenericFileWriterFactory.Builder(table)
@@ -227,37 +615,38 @@ public class TableCompactor {
 
     OutputFileFactory fileFactory =
         OutputFileFactory.builderFor(table, 1, System.currentTimeMillis())
-            .defaultSpec(table.spec())
+            .defaultSpec(spec)
             .operationId(UUID.randomUUID().toString())
             .format(format)
             .build();
 
+    long maxOutputFileSize = group.maxOutputFileSize();
     TaskWriter<Record> writer;
-    if (table.spec().isUnpartitioned()) {
+    if (spec.isUnpartitioned()) {
       writer =
           new UnpartitionedWriter<>(
-              table.spec(), format, writerFactory, fileFactory, table.io(), targetFileSizeBytes);
+              spec, format, writerFactory, fileFactory, table.io(), maxOutputFileSize);
     } else {
       writer =
           new PartitionedAppendWriter(
-              table.spec(),
+              spec,
               format,
               writerFactory,
               fileFactory,
               table.io(),
-              targetFileSizeBytes,
+              maxOutputFileSize,
               table.schema());
     }
 
     try {
       long skippedRecords = 0;
       Schema tableSchema = table.schema();
-      for (FileScanTask task : fileScanTasks) {
+      for (FileScanTask task : group.fileScanTasks()) {
         // Apply every delete file attached to this data file, position AND equality deletes.
         // task.deletes() carries only the delete files that apply to this data file by sequence
         // number; GenericDeleteFilter is Iceberg's standard reader-side delete application.
         DeleteFilter<Record> deleteFilter =
-            new GenericDeleteFilter(table.io(), task, tableSchema, tableSchema);
+            new CachingDeleteFilter(table.io(), task, tableSchema, deleteLoader);
         Schema readSchema = deleteFilter.requiredSchema();
         long[] readCount = {0};
 
@@ -294,13 +683,22 @@ public class TableCompactor {
 
       LOG.debug(
           "Rewrote {} files into {} files for table {}",
-          fileScanTasks.size(),
+          group.fileScanTasks().size(),
           newFiles.size(),
           table.name());
 
       return newFiles;
-    } catch (IOException e) {
-      throw new UncheckedIOException("Failed to rewrite files during compaction", e);
+    } catch (IOException | RuntimeException e) {
+      try {
+        writer.abort();
+      } catch (IOException abortFailure) {
+        LOG.warn("Failed to abort writer during compaction", abortFailure);
+      }
+      if (e instanceof IOException) {
+        throw new UncheckedIOException(
+            "Failed to rewrite files during compaction", (IOException) e);
+      }
+      throw (RuntimeException) e;
     } finally {
       try {
         writer.close();
@@ -331,10 +729,7 @@ public class TableCompactor {
     long expireTimestamp = System.currentTimeMillis();
 
     ExpireSnapshots expire =
-        table
-            .expireSnapshots()
-            .expireOlderThan(expireTimestamp)
-            .retainLast(retainLastSnapshots);
+        table.expireSnapshots().expireOlderThan(expireTimestamp).retainLast(retainLastSnapshots);
 
     List<Snapshot> expired = expire.apply();
     if (expired.isEmpty()) {
@@ -369,16 +764,189 @@ public class TableCompactor {
         .build();
   }
 
+  /**
+   * Core bin-pack planner, plus: a file qualifies when its applied equality-delete rows reach the
+   * threshold, and a group holding such a file survives the group filter even when it is a single
+   * full-size file. By size, only files below the target qualify, as before: files at or above it
+   * are never split. Keeps every scanned task so the caller can find deletes left dangling.
+   */
+  static class DeleteAwarePlanner extends BinPackRewriteFilePlanner {
+    private final long targetFileSizeBytes;
+    private final long equalityDeleteRecordThreshold;
+    private final List<FileScanTask> scannedTasks = Lists.newArrayList();
+
+    DeleteAwarePlanner(
+        Table table,
+        long snapshotId,
+        long targetFileSizeBytes,
+        long equalityDeleteRecordThreshold) {
+      super(table, Expressions.alwaysTrue(), snapshotId, false);
+      this.targetFileSizeBytes = targetFileSizeBytes;
+      this.equalityDeleteRecordThreshold = equalityDeleteRecordThreshold;
+    }
+
+    @Override
+    protected boolean outsideDesiredFileSizeRange(FileScanTask task) {
+      return task.length() < targetFileSizeBytes;
+    }
+
+    List<FileScanTask> scannedTasks() {
+      return scannedTasks;
+    }
+
+    private boolean tooManyEqualityDeleteRecords(FileScanTask task) {
+      return equalityDeleteRecords(task) >= equalityDeleteRecordThreshold;
+    }
+
+    @Override
+    protected Iterable<FileScanTask> filterFiles(Iterable<FileScanTask> tasks) {
+      List<FileScanTask> all = Lists.newArrayList(tasks);
+      scannedTasks.addAll(all);
+      Set<FileScanTask> selected = Collections.newSetFromMap(new IdentityHashMap<>());
+      Iterables.addAll(selected, super.filterFiles(all));
+      return Iterables.filter(
+          all, task -> selected.contains(task) || tooManyEqualityDeleteRecords(task));
+    }
+
+    @Override
+    protected Iterable<List<FileScanTask>> filterFileGroups(List<List<FileScanTask>> groups) {
+      Set<List<FileScanTask>> selected = Collections.newSetFromMap(new IdentityHashMap<>());
+      Iterables.addAll(selected, super.filterFileGroups(groups));
+      return Iterables.filter(
+          groups,
+          group ->
+              selected.contains(group)
+                  || group.stream().anyMatch(this::tooManyEqualityDeleteRecords));
+    }
+  }
+
+  /** {@link GenericDeleteFilter} that loads deletes through a loader shared across data files. */
+  private static class CachingDeleteFilter extends GenericDeleteFilter {
+    private final DeleteLoader deleteLoader;
+
+    CachingDeleteFilter(FileIO io, FileScanTask task, Schema schema, DeleteLoader deleteLoader) {
+      super(io, task, schema, schema);
+      this.deleteLoader = deleteLoader;
+    }
+
+    @Override
+    protected DeleteLoader newDeleteLoader() {
+      return deleteLoader;
+    }
+  }
+
+  /**
+   * Caches each delete file's parsed content for one compaction run, so a delete file that applies
+   * to many data files is read once. LRU, bounded by the loader's estimated size in bytes; files
+   * estimated above a quarter of the budget are read uncached.
+   */
+  static class CachingDeleteLoader extends BaseDeleteLoader {
+    private final long maxBytes;
+    private final LinkedHashMap<String, Object> values = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<String, Long> sizes = Maps.newHashMap();
+    private long usedBytes = 0;
+
+    CachingDeleteLoader(Function<DeleteFile, InputFile> loadInputFile, long maxBytes) {
+      super(loadInputFile);
+      this.maxBytes = maxBytes;
+    }
+
+    @Override
+    protected boolean canCache(long size) {
+      return size <= maxBytes / 4;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    protected <V> V getOrLoad(String key, Supplier<V> valueSupplier, long valueSize) {
+      synchronized (this) {
+        Object cached = values.get(key);
+        if (cached != null) {
+          return (V) cached;
+        }
+      }
+
+      V value = valueSupplier.get();
+      synchronized (this) {
+        if (values.putIfAbsent(key, value) == null) {
+          sizes.put(key, valueSize);
+          usedBytes += valueSize;
+          Iterator<Map.Entry<String, Object>> eldest = values.entrySet().iterator();
+          while (usedBytes > maxBytes && eldest.hasNext()) {
+            String evicted = eldest.next().getKey();
+            if (!evicted.equals(key)) {
+              eldest.remove();
+              usedBytes -= sizes.remove(evicted);
+            }
+          }
+        }
+      }
+      return value;
+    }
+
+    synchronized int cachedFiles() {
+      return values.size();
+    }
+  }
+
+  /** What one compaction run rewrites, from the branch head it planned on. */
+  static class CompactionPlan {
+    static final CompactionPlan EMPTY = new CompactionPlan(null, List.of(), Set.of(), Map.of());
+
+    private final Snapshot startSnapshot;
+    private final List<RewriteFileGroup> groups;
+    private final Set<DeleteFile> danglingDeletes;
+    private final Map<String, String> offsets;
+
+    CompactionPlan(
+        Snapshot startSnapshot,
+        List<RewriteFileGroup> groups,
+        Set<DeleteFile> danglingDeletes,
+        Map<String, String> offsets) {
+      this.startSnapshot = startSnapshot;
+      this.groups = groups;
+      this.danglingDeletes = danglingDeletes;
+      this.offsets = offsets;
+    }
+
+    Snapshot startSnapshot() {
+      return startSnapshot;
+    }
+
+    List<RewriteFileGroup> groups() {
+      return groups;
+    }
+
+    Set<DeleteFile> danglingDeletes() {
+      return danglingDeletes;
+    }
+
+    Map<String, String> offsets() {
+      return offsets;
+    }
+
+    boolean hasWork() {
+      return !groups.isEmpty();
+    }
+
+    int rewrittenFileCount() {
+      return groups.stream().mapToInt(RewriteFileGroup::inputFileNum).sum();
+    }
+  }
+
   public static class CompactionResult {
-    static final CompactionResult EMPTY = new CompactionResult(0, 0, 0);
+    static final CompactionResult EMPTY = new CompactionResult(0, 0, 0, 0);
 
     private final int filesRemoved;
     private final int filesAdded;
+    private final int deleteFilesRemoved;
     private final int snapshotsExpired;
 
-    CompactionResult(int filesRemoved, int filesAdded, int snapshotsExpired) {
+    CompactionResult(
+        int filesRemoved, int filesAdded, int deleteFilesRemoved, int snapshotsExpired) {
       this.filesRemoved = filesRemoved;
       this.filesAdded = filesAdded;
+      this.deleteFilesRemoved = deleteFilesRemoved;
       this.snapshotsExpired = snapshotsExpired;
     }
 
@@ -390,21 +958,26 @@ public class TableCompactor {
       return filesAdded;
     }
 
+    public int deleteFilesRemoved() {
+      return deleteFilesRemoved;
+    }
+
     public int snapshotsExpired() {
       return snapshotsExpired;
     }
 
     public boolean hasChanges() {
-      return filesRemoved > 0;
+      return filesRemoved > 0 || deleteFilesRemoved > 0;
     }
 
     @Override
     public String toString() {
       return String.format(
           java.util.Locale.ROOT,
-          "CompactionResult{removed=%d, added=%d, snapshotsExpired=%d}",
+          "CompactionResult{removed=%d, added=%d, deleteFilesRemoved=%d, snapshotsExpired=%d}",
           filesRemoved,
           filesAdded,
+          deleteFilesRemoved,
           snapshotsExpired);
     }
   }

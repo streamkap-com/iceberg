@@ -117,8 +117,7 @@ public class IcebergSinkConfig extends AbstractConfig {
   public static final int SCHEMA_UPDATE_RETRIES = 2; // 3 total attempts
   public static final int CREATE_TABLE_RETRIES = 2; // 3 total attempts
 
-  private static final String TABLES_COMPACTION_ENABLED_PROP =
-      "iceberg.tables.compaction.enabled";
+  private static final String TABLES_COMPACTION_ENABLED_PROP = "iceberg.tables.compaction.enabled";
   private static final String TABLES_COMPACTION_TARGET_FILE_SIZE_BYTES_PROP =
       "iceberg.tables.compaction.target-file-size-bytes";
   private static final long TABLES_COMPACTION_TARGET_FILE_SIZE_BYTES_DEFAULT =
@@ -137,6 +136,16 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final String TABLES_COMPACTION_RETAIN_LAST_PROP =
       "iceberg.tables.compaction.retain-last";
   private static final int TABLES_COMPACTION_RETAIN_LAST_DEFAULT = 1;
+  private static final String TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_PROP =
+      "iceberg.tables.compaction.equality-delete-record-threshold";
+  private static final long TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_DEFAULT = 50_000L;
+  private static final String TABLES_COMPACTION_DELETE_FILE_THRESHOLD_PROP =
+      "iceberg.tables.compaction.delete-file-threshold";
+  private static final int TABLES_COMPACTION_DELETE_FILE_THRESHOLD_DEFAULT = 1_000;
+  private static final String TABLES_COMPACTION_MAX_REWRITE_BYTES_PROP =
+      "iceberg.tables.compaction.max-rewrite-bytes";
+  private static final String TABLES_COMPACTION_THREADS_PROP = "iceberg.tables.compaction.threads";
+  private static final int TABLES_COMPACTION_THREADS_DEFAULT = 1;
 
   private static final String COORDINATOR_EXECUTOR_KEEP_ALIVE_TIMEOUT_MS =
       "iceberg.coordinator-executor-keep-alive-timeout-ms";
@@ -366,6 +375,38 @@ public class IcebergSinkConfig extends AbstractConfig {
         TABLES_COMPACTION_RETAIN_LAST_DEFAULT,
         Importance.MEDIUM,
         "Number of most recent snapshots to retain when expiring snapshots after compaction");
+    configDef.define(
+        TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_PROP,
+        ConfigDef.Type.LONG,
+        TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_DEFAULT,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Rewrite a data file regardless of its size once the equality-delete rows applied to it "
+            + "reach this count");
+    configDef.define(
+        TABLES_COMPACTION_DELETE_FILE_THRESHOLD_PROP,
+        ConfigDef.Type.INT,
+        TABLES_COMPACTION_DELETE_FILE_THRESHOLD_DEFAULT,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Rewrite a data file regardless of its size once the delete files applied to it reach "
+            + "this count");
+    configDef.define(
+        TABLES_COMPACTION_MAX_REWRITE_BYTES_PROP,
+        ConfigDef.Type.LONG,
+        Long.MAX_VALUE,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Maximum bytes of data files to rewrite in a single compaction run");
+    configDef.define(
+        TABLES_COMPACTION_THREADS_PROP,
+        ConfigDef.Type.INT,
+        TABLES_COMPACTION_THREADS_DEFAULT,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Threads used to rewrite file groups in a compaction run, default is 1 (serial, on the "
+            + "coordinator thread). Groups are per partition, so a value above 1 shortens compaction "
+            + "of tables that touch many partitions; each thread holds one group's writer and deletes");
     return configDef;
   }
 
@@ -648,6 +689,22 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public int compactionRetainLast() {
     return getInt(TABLES_COMPACTION_RETAIN_LAST_PROP);
+  }
+
+  public long compactionEqualityDeleteRecordThreshold() {
+    return getLong(TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_PROP);
+  }
+
+  public int compactionDeleteFileThreshold() {
+    return getInt(TABLES_COMPACTION_DELETE_FILE_THRESHOLD_PROP);
+  }
+
+  public long compactionMaxRewriteBytes() {
+    return getLong(TABLES_COMPACTION_MAX_REWRITE_BYTES_PROP);
+  }
+
+  public int compactionThreads() {
+    return getInt(TABLES_COMPACTION_THREADS_PROP);
   }
 
   public JsonConverter jsonConverter() {
