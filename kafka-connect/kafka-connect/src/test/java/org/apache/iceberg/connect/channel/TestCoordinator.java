@@ -109,6 +109,31 @@ public class TestCoordinator extends ChannelTestBase {
   }
 
   @Test
+  public void testResolverCommitsToItsBranchThenPublishesMain() {
+    when(config.equalityDeleteResolverEnabled()).thenReturn(true);
+    when(config.equalityDeleteResolverThreads()).thenReturn(2);
+    when(config.equalityDeleteResolverBranch()).thenReturn("streamkap-ingest");
+    OffsetDateTime ts = EventTestUtil.now();
+    UUID commitId =
+        coordinatorTest(
+            ImmutableList.of(EventTestUtil.createDataFile()),
+            ImmutableList.of(EventTestUtil.createDeleteFile()),
+            ts);
+
+    table.refresh();
+    Snapshot ingest = table.snapshot("streamkap-ingest");
+    assertThat(ingest).isNotNull();
+    // main is published by fast-forward to the resolved ingest head
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(ingest.snapshotId());
+    // the equality delete of this commit applied to no older file: resolved away, not on main
+    assertThat(ingest.summary()).containsEntry("streamkap.equality-deletes-resolved", "1");
+    assertThat(ingest.summary()).containsEntry(OFFSETS_SNAPSHOT_PROP, "{\"0\":3}");
+    Snapshot sinkCommit = table.snapshot(ingest.parentId());
+    assertThat(sinkCommit.summary()).containsEntry(COMMIT_ID_SNAPSHOT_PROP, commitId.toString());
+    assertCommitComplete(2, commitId, ts);
+  }
+
+  @Test
   public void testCommitNoFiles() {
     OffsetDateTime ts = EventTestUtil.now();
     UUID commitId = coordinatorTest(ImmutableList.of(), ImmutableList.of(), ts);

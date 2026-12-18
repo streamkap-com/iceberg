@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
@@ -64,6 +65,60 @@ public class TestCommitterImpl {
     CommitterImpl committer = new CommitterImpl();
     assertThat(committer.containsFirstPartition(members, leaderAssignments)).isTrue();
     assertThat(committer.containsFirstPartition(members, nonLeaderAssignments)).isFalse();
+  }
+
+  @Test
+  public void testNoAssignmentsMidRebalanceIsNotLeader() {
+    MemberDescription member =
+        new MemberDescription(
+            null, Optional.empty(), null, null, new MemberAssignment(ImmutableSet.of()));
+    CommitterImpl committer = new CommitterImpl();
+    // used to throw "No partitions assigned, cannot determine leader" and kill the task
+    assertThat(committer.containsFirstPartition(ImmutableList.of(member), ImmutableList.of()))
+        .isFalse();
+    assertThat(committer.containsFirstPartition(ImmutableList.of(), ImmutableList.of())).isFalse();
+  }
+
+  @Test
+  public void testHasLeaderPartitionWaitsOutARebalanceWithoutAssignments()
+      throws NoSuchFieldException, IllegalAccessException {
+    MemberDescription unassigned =
+        new MemberDescription(
+            null, Optional.empty(), null, null, new MemberAssignment(ImmutableSet.of()));
+    MemberDescription assigned =
+        new MemberDescription(
+            null,
+            Optional.empty(),
+            null,
+            null,
+            new MemberAssignment(ImmutableSet.of(new TopicPartition("topic1", 0))));
+
+    CommitterImpl committer = new CommitterImpl();
+    Field configField = CommitterImpl.class.getDeclaredField("config");
+    Field clientFactoryField = CommitterImpl.class.getDeclaredField("clientFactory");
+    configField.setAccessible(true);
+    clientFactoryField.setAccessible(true);
+    IcebergSinkConfig config = mock(IcebergSinkConfig.class);
+    when(config.connectGroupId()).thenReturn("test-group");
+    configField.set(committer, config);
+    KafkaClientFactory clientFactory = mock(KafkaClientFactory.class);
+    when(clientFactory.createAdmin()).thenReturn(mock(Admin.class));
+    clientFactoryField.set(committer, clientFactory);
+
+    try (MockedStatic<KafkaUtils> mockKafkaUtils = mockStatic(KafkaUtils.class)) {
+      ConsumerGroupDescription description = mock(ConsumerGroupDescription.class);
+      mockKafkaUtils
+          .when(() -> KafkaUtils.consumerGroupDescription(any(), any()))
+          .thenReturn(description);
+      // first describe: rebalance in progress, no assignments; second: settled
+      when(description.members())
+          .thenReturn(ImmutableList.of(unassigned))
+          .thenReturn(ImmutableList.of(assigned));
+
+      assertThat(committer.hasLeaderPartition(ImmutableList.of(new TopicPartition("topic1", 0))))
+          .isTrue();
+      mockKafkaUtils.verify(() -> KafkaUtils.consumerGroupDescription(any(), any()), times(2));
+    }
   }
 
   @Test

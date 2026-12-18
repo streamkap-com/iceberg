@@ -107,3 +107,58 @@ jobs:
         name: test logs
         path: |
           **/build/testlogs
+
+  # Streamkap: tests against a real GCS bucket (tag "gcs"), e.g. TestEqualityDeleteResolverGcs.
+  # No-op unless the branch name contains GCS or BQ (any case); never part of kafka-connect-tests.
+  # Needs secret ICEBERG_GCS_IT_SA_KEY (service-account JSON key with object admin on the bucket)
+  # and variables ICEBERG_GCS_IT_BUCKET, ICEBERG_GCS_IT_PROJECT.
+  kafka-connect-gcs-tests:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Gate on branch name
+      id: gate
+      env:
+        BRANCH: ${{ github.head_ref || github.ref_name }}
+      run: |
+        if echo "$BRANCH" | grep -qiE 'gcs|bq'; then
+          echo "run=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "Skipped tests, use BQ/GCS in the branch name to run them"
+          echo "Skipped tests, use BQ/GCS in the branch name to run them" >> "$GITHUB_STEP_SUMMARY"
+          echo "run=false" >> "$GITHUB_OUTPUT"
+        fi
+    - uses: actions/checkout@v6
+      if: steps.gate.outputs.run == 'true'
+    - uses: actions/setup-java@v5
+      if: steps.gate.outputs.run == 'true'
+      with:
+        distribution: zulu
+        java-version: 21
+    - uses: actions/cache@v5
+      if: steps.gate.outputs.run == 'true'
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+        restore-keys: ${{ runner.os }}-gradle-
+    - name: GCS tests
+      if: steps.gate.outputs.run == 'true'
+      env:
+        GCP_SA_KEY: ${{ secrets.ICEBERG_GCS_IT_SA_KEY }}
+        ICEBERG_GCS_IT: "true"
+        ICEBERG_GCS_IT_BUCKET: ${{ vars.ICEBERG_GCS_IT_BUCKET }}
+        ICEBERG_GCS_IT_PROJECT: ${{ vars.ICEBERG_GCS_IT_PROJECT }}
+        ICEBERG_GCS_IT_CREDENTIALS_FILE: ${{ runner.temp }}/gcs-it-key.json
+        ICEBERG_GCS_IT_PREFIX: it-gha/${{ github.run_id }}-${{ github.run_attempt }}
+        PERF_OUT: ${{ github.workspace }}/build/perf
+      run: |
+        printf '%s' "$GCP_SA_KEY" > "$ICEBERG_GCS_IT_CREDENTIALS_FILE"
+        ./gradlew -DsparkVersions= -DflinkVersions= -DkafkaVersions=3 \
+          :iceberg-kafka-connect:iceberg-kafka-connect:test --tests '*Gcs' \
+          -Pquick=true -x javadoc
+    - name: Report
+      if: always() && steps.gate.outputs.run == 'true'
+      run: |
+        for f in build/perf/*.txt; do [ -f "$f" ] && { echo '```'; cat "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; done
+        rm -f "${{ runner.temp }}/gcs-it-key.json"

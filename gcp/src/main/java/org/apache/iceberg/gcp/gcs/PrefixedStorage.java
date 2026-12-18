@@ -29,8 +29,10 @@ import com.google.cloud.gcs.analyticscore.client.GcsFileSystemOptions;
 import com.google.cloud.gcs.analyticscore.core.GcsAnalyticsCoreOptions;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.apache.iceberg.EnvironmentContext;
 import org.apache.iceberg.gcp.GCPAuthUtils;
@@ -138,7 +140,9 @@ class PrefixedStorage implements AutoCloseable {
     // Google Cloud APIs default to automatically detect the credentials to use, which is
     // in most cases the convenient way, especially in GCP.
     // See javadoc of com.google.auth.oauth2.GoogleCredentials.getApplicationDefault()
-    if (properties.oauth2Token().isPresent()) {
+    if (properties.credentialsJson().isPresent()) {
+      return credentialsFromJson(properties.credentialsJson().get());
+    } else if (properties.oauth2Token().isPresent()) {
       return GCPAuthUtils.oauth2CredentialsFromGcpProperties(properties, closeableGroup);
     } else if (properties.noAuth()) {
       // Explicitly allow "no credentials" for testing purposes
@@ -147,6 +151,18 @@ class PrefixedStorage implements AutoCloseable {
       return buildImpersonatedCredentials(properties);
     } else {
       return null;
+    }
+  }
+
+  private static Credentials credentialsFromJson(String json) {
+    try {
+      return GoogleCredentials.fromStream(
+              new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8)))
+          .createScoped("https://www.googleapis.com/auth/cloud-platform");
+    } catch (IOException e) {
+      // The message never includes the key material.
+      throw new UncheckedIOException(
+          "Failed to read GCS credentials from " + GCPProperties.GCP_CREDENTIALS_JSON, e);
     }
   }
 

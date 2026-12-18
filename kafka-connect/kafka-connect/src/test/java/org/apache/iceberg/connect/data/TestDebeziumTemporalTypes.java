@@ -19,6 +19,7 @@
 package org.apache.iceberg.connect.data;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -27,6 +28,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.Map;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.connect.IcebergSinkConfig;
@@ -46,6 +48,7 @@ import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -188,6 +191,151 @@ public class TestDebeziumTemporalTypes {
         .isEqualTo(MIN_TS);
     assertThat(convertedValue(TimestampType.withoutZone(), ZONED_TIMESTAMP, "infinity"))
         .isEqualTo(MAX_TS.toLocalDateTime());
+  }
+
+  // today's parseZonedTimestamp, kept inline as the reference for the fast path
+  private static OffsetDateTime referenceParseZonedTimestamp(String value) {
+    String str = value.trim();
+    OffsetDateTime infinity = DebeziumTemporal.infinityOrNull(str);
+    if (infinity != null) {
+      return infinity;
+    }
+    OffsetDateTime parsed =
+        OffsetDateTime.parse(str, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+            .withOffsetSameInstant(ZoneOffset.UTC);
+    if (parsed.isBefore(DebeziumTemporal.MIN_TIMESTAMP)) {
+      return DebeziumTemporal.MIN_TIMESTAMP;
+    } else if (parsed.isAfter(DebeziumTemporal.MAX_TIMESTAMP)) {
+      return DebeziumTemporal.MAX_TIMESTAMP;
+    }
+    return parsed;
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        // fraction widths 0-9
+        "2024-03-10T12:34:56Z",
+        "2024-03-10T12:34:56.1Z",
+        "2024-03-10T12:34:56.12Z",
+        "2024-03-10T12:34:56.123Z",
+        "2024-03-10T12:34:56.1234Z",
+        "2024-03-10T12:34:56.12345Z",
+        "2024-03-10T12:34:56.123456Z",
+        "2024-03-10T12:34:56.1234567Z",
+        "2024-03-10T12:34:56.12345678Z",
+        "2024-03-10T12:34:56.123456789Z",
+        "2024-03-10T12:34:56.000000Z",
+        // offsets
+        "2024-03-10T23:30:00.5+05:30",
+        "2024-03-10T01:02:03-08:00",
+        "2024-03-10T01:02:03.000001-08:00",
+        "2024-03-10T01:02:03+14:00",
+        "2024-03-10T01:02:03+00:00",
+        "2024-03-10T01:02:03-00:00",
+        "2024-03-10T01:02:03-00:30",
+        "2024-03-10T01:02:03+18:00",
+        "2024-03-10T01:02:03-18:00",
+        "2024-03-10T01:02:03+05:45:30",
+        // day / year rollover through the offset, leap day
+        "2024-12-31T23:30:00-01:00",
+        "2024-01-01T00:30:00+01:00",
+        "2024-02-29T12:00:00Z",
+        // case and whitespace
+        "2024-03-10t12:34:56Z",
+        "2024-03-10T12:34:56z",
+        "2024-03-10t12:34:56.123456z",
+        "  2024-03-10T12:34:56.123456Z",
+        "2024-03-10T12:34:56.123456Z  ",
+        "\t2024-03-10T12:34:56.123456Z\n",
+        // shapes the fast path leaves to the JDK parser
+        "2024-03-10T12:34Z",
+        "2024-03-10T12:34+05:30",
+        "2024-03-10T12:34:56.Z",
+        "2024-03-10T12:34:56+05",
+        // bounds and clamping
+        "0000-01-01T00:00:00Z",
+        "+10000-01-01T00:00:00Z",
+        "9999-12-31T23:59:59.999999Z",
+        "9999-12-31T23:59:59.999999999Z",
+        "9999-12-31T23:59:59.999999-01:00",
+        "9999-12-31T23:30:00+01:00",
+        "0001-01-01T00:00:00Z",
+        "0001-01-01T00:00:00.000001Z",
+        "0001-01-01T00:00:00+01:00",
+        "0001-01-01T00:30:00-01:00",
+        "1969-12-31T23:59:59.999999999Z",
+        "1970-01-01T00:00:00Z",
+        // infinity
+        "infinity",
+        "-infinity",
+        "+infinity",
+        "Infinity",
+        " -infinity "
+      })
+  public void testParseZonedTimestampMatchesReference(String value) {
+    OffsetDateTime expected = referenceParseZonedTimestamp(value);
+    OffsetDateTime actual = DebeziumTemporal.parseZonedTimestamp(value);
+    assertThat(actual).isEqualTo(expected);
+    assertThat(actual.getOffset()).isSameAs(ZoneOffset.UTC);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "2024-02-30T00:00:00Z",
+        "2023-02-29T00:00:00Z",
+        "2024-13-01T00:00:00Z",
+        "2024-00-01T00:00:00Z",
+        "2024-01-00T00:00:00Z",
+        "2024-01-01T24:00:00Z",
+        "2024-01-01T00:60:00Z",
+        "2024-12-31T23:59:60Z",
+        "2024-01-01T00:00:00+19:00",
+        "2024-01-01T00:00:00-18:01",
+        "2024-01-01T00:00:00+05:60",
+        "2024-01-01T00:00:00+0530",
+        "2024-01-01T00:00:00",
+        "2024-01-01T00:00:00.1234567890Z",
+        "2024-01-01 00:00:00Z",
+        "2024-01-01T00:00:00 Z",
+        "2024-1-01T00:00:00Z",
+        "10000-01-01T00:00:00Z",
+        "2024-01-01T00:00:00ZZ",
+        "2024-01-01T00:00:00+05:30x",
+        "2024-01-01T0a:00:00Z",
+        "2024-01-01T00:00:00.12a4Z",
+        "garbage",
+        "",
+        "   ",
+        "2024-01-01T00:00:00\u0660Z"
+      })
+  public void testParseZonedTimestampInvalidThrowsLikeReference(String value) {
+    Throwable expected = catchThrowable(() -> referenceParseZonedTimestamp(value));
+    assertThat(expected).as("reference must reject %s", value).isNotNull();
+    Throwable actual = catchThrowable(() -> DebeziumTemporal.parseZonedTimestamp(value));
+    assertThat(actual).isExactlyInstanceOf(expected.getClass());
+    assertThat(actual).hasMessage(expected.getMessage());
+  }
+
+  // non-asserting measurement; run with ZONED_TIMESTAMP_BENCH=true
+  @Test
+  @EnabledIfEnvironmentVariable(named = "ZONED_TIMESTAMP_BENCH", matches = "true")
+  public void measureParseZonedTimestamp() {
+    String value = "2026-12-17T21:21:23.123456Z";
+    int n = 1_000_000;
+    long sink = 0;
+    for (int round = 0; round < 5; round++) {
+      long start = System.nanoTime();
+      for (int i = 0; i < n; i++) {
+        sink += DebeziumTemporal.parseZonedTimestamp(value).getNano();
+      }
+      long elapsed = System.nanoTime() - start;
+      System.out.printf(
+          "parseZonedTimestamp round %d: %.1f ns/op (N=%d, java %s)%n",
+          round, elapsed / (double) n, n, System.getProperty("java.version"));
+    }
+    System.out.println("sink " + sink);
   }
 
   @Test

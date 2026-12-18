@@ -21,8 +21,10 @@ package org.apache.iceberg.io;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
@@ -51,9 +53,13 @@ import org.slf4j.LoggerFactory;
 public abstract class BaseTaskWriter<T> implements TaskWriter<T> {
   private static final Logger LOG = LoggerFactory.getLogger(BaseTaskWriter.class);
 
-  private final List<DataFile> completedDataFiles = Lists.newArrayList();
-  private final List<DeleteFile> completedDeleteFiles = Lists.newArrayList();
-  private final CharSequenceSet referencedDataFiles = CharSequenceSet.empty();
+  // synchronized: subclasses may close their per-partition writers concurrently
+  private final List<DataFile> completedDataFiles =
+      Collections.synchronizedList(Lists.newArrayList());
+  private final List<DeleteFile> completedDeleteFiles =
+      Collections.synchronizedList(Lists.newArrayList());
+  private final Set<CharSequence> referencedDataFiles =
+      Collections.synchronizedSet(CharSequenceSet.empty());
 
   private final PartitionSpec spec;
   private final FileFormat format;
@@ -121,7 +127,7 @@ public abstract class BaseTaskWriter<T> implements TaskWriter<T> {
     return spec;
   }
 
-  protected void setFailure(Throwable throwable) {
+  protected synchronized void setFailure(Throwable throwable) {
     if (failure == null) {
       this.failure = throwable;
     }

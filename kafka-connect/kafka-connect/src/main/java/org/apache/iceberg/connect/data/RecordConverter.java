@@ -81,6 +81,11 @@ class RecordConverter {
   private final NameMapping nameMapping;
   private final IcebergSinkConfig config;
   private final Map<Integer, Map<String, NestedField>> structNameMap = Maps.newHashMap();
+  // caseInsensitiveField lowercases its argument on every call, which is hot per field per record
+  // on wide tables; the schema is fixed for this converter's lifetime, so hits are cached by
+  // struct field id then record field name (misses are not cached, they drive schema evolution)
+  private final Map<Integer, Map<String, NestedField>> caseInsensitiveFieldCache =
+      Maps.newHashMap();
 
   RecordConverter(Table table, IcebergSinkConfig config) {
     this.tableSchema = table.schema();
@@ -269,13 +274,27 @@ class RecordConverter {
   private NestedField lookupStructField(String fieldName, StructType schema, int structFieldId) {
     if (nameMapping == null) {
       return config.schemaCaseInsensitive()
-          ? schema.caseInsensitiveField(fieldName)
+          ? cachedCaseInsensitiveField(fieldName, schema, structFieldId)
           : schema.field(fieldName);
     }
 
     return structNameMap
         .computeIfAbsent(structFieldId, notUsed -> createStructNameMap(schema))
         .get(fieldName);
+  }
+
+  private NestedField cachedCaseInsensitiveField(
+      String fieldName, StructType schema, int structFieldId) {
+    Map<String, NestedField> fields =
+        caseInsensitiveFieldCache.computeIfAbsent(structFieldId, notUsed -> Maps.newHashMap());
+    NestedField field = fields.get(fieldName);
+    if (field == null) {
+      field = schema.caseInsensitiveField(fieldName);
+      if (field != null) {
+        fields.put(fieldName, field);
+      }
+    }
+    return field;
   }
 
   private Map<String, NestedField> createStructNameMap(StructType schema) {

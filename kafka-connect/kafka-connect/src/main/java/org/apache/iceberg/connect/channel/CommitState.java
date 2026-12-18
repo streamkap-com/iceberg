@@ -22,6 +22,8 @@ import java.time.OffsetDateTime;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.apache.iceberg.connect.IcebergSinkConfig;
@@ -30,6 +32,7 @@ import org.apache.iceberg.connect.events.DataWritten;
 import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.connect.events.TopicPartitionOffset;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
+import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -63,7 +66,33 @@ class CommitState {
       LOG.warn(
           "Received commit ready when no commit in progress, this can happen during recovery. Commit ID: {}",
           dataComplete.commitId());
+    } else if (!currentCommitId.equals(dataComplete.commitId())) {
+      // a task answering an earlier, timed-out commit: it was slow, not idle
+      LOG.info(
+          "Received late commit ready for commit {} during commit {}, {} partition(s), not counted",
+          dataComplete.commitId(),
+          currentCommitId,
+          dataComplete.assignments().size());
     }
+  }
+
+  /** Partitions whose DATA_COMPLETE for the current commit has arrived. */
+  Set<TopicPartition> readyPartitions() {
+    return readyBuffer.stream()
+        .filter(payload -> Objects.equals(currentCommitId, payload.commitId()))
+        .flatMap(payload -> payload.assignments().stream())
+        .map(tpo -> new TopicPartition(tpo.topic(), tpo.partition()))
+        .collect(Collectors.toSet());
+  }
+
+  /** Milliseconds since the current commit started (since startup before the first). */
+  long elapsedMs() {
+    return System.currentTimeMillis() - startTime;
+  }
+
+  /** DATA_WRITTEN events buffered for the next table commits. */
+  int responseCount() {
+    return commitBuffer.size();
   }
 
   UUID currentCommitId() {

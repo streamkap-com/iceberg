@@ -53,6 +53,7 @@ abstract class Channel {
   private final Admin admin;
   private final Map<Integer, Long> controlTopicOffsets = Maps.newHashMap();
   private final String producerId;
+  private final Object maxRequestSize;
 
   Channel(
       String name,
@@ -70,6 +71,8 @@ abstract class Channel {
     this.admin = clientFactory.createAdmin();
 
     this.producerId = UUID.randomUUID().toString();
+    Map<String, String> kafkaProps = config.kafkaProps();
+    this.maxRequestSize = kafkaProps == null ? null : kafkaProps.get("max.request.size");
   }
 
   protected void send(Event event) {
@@ -85,8 +88,8 @@ abstract class Channel {
         events.stream()
             .map(
                 event -> {
-                  LOG.info("Sending event of type: {}", event.type().name());
                   byte[] data = AvroUtil.encode(event);
+                  LOG.info("Sending event of type: {}, {} bytes", event.type().name(), data.length);
                   // key by producer ID to keep event order
                   return new ProducerRecord<>(controlTopic, producerId, data);
                 })
@@ -104,6 +107,16 @@ abstract class Channel {
         }
         producer.commitTransaction();
       } catch (Exception e) {
+        // a DATA_WRITTEN listing thousands of files can exceed max.request.size
+        // (RecordTooLargeException)
+        LOG.error(
+            "Control topic {} transaction failed: {} event(s), {} bytes total, largest {} bytes, max.request.size {} (iceberg.kafka.max.request.size, unset = producer default)",
+            controlTopic,
+            recordList.size(),
+            recordList.stream().mapToLong(r -> r.value().length).sum(),
+            recordList.stream().mapToLong(r -> r.value().length).max().orElse(0),
+            maxRequestSize,
+            e);
         try {
           producer.abortTransaction();
         } catch (Exception ex) {

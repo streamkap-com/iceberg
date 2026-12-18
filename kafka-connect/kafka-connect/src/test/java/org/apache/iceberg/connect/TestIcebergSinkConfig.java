@@ -78,6 +78,110 @@ public class TestIcebergSinkConfig {
   }
 
   @Test
+  public void testWriterCloseThreads() {
+    Map<String, String> props =
+        ImmutableMap.of(
+            "topics", "source-topic",
+            "iceberg.catalog.type", "rest",
+            "iceberg.tables", "db.landing");
+    assertThat(new IcebergSinkConfig(props).writerCloseThreads()).isEqualTo(1);
+
+    Map<String, String> withThreads =
+        ImmutableMap.<String, String>builder()
+            .putAll(props)
+            .put("iceberg.tables.writer-close-threads", "16")
+            .build();
+    assertThat(new IcebergSinkConfig(withThreads).writerCloseThreads()).isEqualTo(16);
+
+    Map<String, String> zeroThreads =
+        ImmutableMap.<String, String>builder()
+            .putAll(props)
+            .put("iceberg.tables.writer-close-threads", "0")
+            .build();
+    assertThatThrownBy(() -> new IcebergSinkConfig(zeroThreads))
+        .isInstanceOf(ConfigException.class)
+        .hasMessageContaining("iceberg.tables.writer-close-threads");
+  }
+
+  @Test
+  public void testCompactionThreads() {
+    Map<String, String> props =
+        ImmutableMap.of(
+            "topics", "source-topic",
+            "iceberg.catalog.type", "rest",
+            "iceberg.tables", "db.landing");
+    assertThat(new IcebergSinkConfig(props).compactionThreads()).isEqualTo(1);
+
+    Map<String, String> withThreads =
+        ImmutableMap.<String, String>builder()
+            .putAll(props)
+            .put("iceberg.tables.compaction.threads", "8")
+            .build();
+    assertThat(new IcebergSinkConfig(withThreads).compactionThreads()).isEqualTo(8);
+
+    Map<String, String> zeroThreads =
+        ImmutableMap.<String, String>builder()
+            .putAll(props)
+            .put("iceberg.tables.compaction.threads", "0")
+            .build();
+    assertThatThrownBy(() -> new IcebergSinkConfig(zeroThreads))
+        .isInstanceOf(ConfigException.class)
+        .hasMessageContaining("iceberg.tables.compaction.threads");
+  }
+
+  @Test
+  public void testEqualityDeleteResolverDefaultsOff() {
+    Map<String, String> props =
+        ImmutableMap.of(
+            "topics", "source-topic",
+            "iceberg.catalog.type", "rest",
+            "iceberg.tables", "db.landing");
+    IcebergSinkConfig config = new IcebergSinkConfig(props);
+    assertThat(config.equalityDeleteResolverEnabled()).isFalse();
+    assertThat(config.equalityDeleteResolverThreads()).isEqualTo(8);
+    assertThat(config.equalityDeleteResolverBranch()).isEqualTo("streamkap-ingest");
+
+    Map<String, String> on =
+        ImmutableMap.<String, String>builder()
+            .putAll(props)
+            .put("iceberg.tables.equality-delete-resolver.enabled", "true")
+            .put("iceberg.tables.equality-delete-resolver.threads", "32")
+            .build();
+    assertThat(new IcebergSinkConfig(on).equalityDeleteResolverEnabled()).isTrue();
+    assertThat(new IcebergSinkConfig(on).equalityDeleteResolverThreads()).isEqualTo(32);
+  }
+
+  @Test
+  public void testTableConfigFromParallelCommitterThreads() throws Exception {
+    Map<String, String> props =
+        ImmutableMap.of(
+            "topics", "source-topic",
+            "iceberg.catalog.type", "rest",
+            "iceberg.tables", "db.a,db.b,db.c");
+    for (int run = 0; run < 50; run++) {
+      IcebergSinkConfig config = new IcebergSinkConfig(props);
+      java.util.concurrent.ExecutorService pool =
+          java.util.concurrent.Executors.newFixedThreadPool(16);
+      java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+      java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+      for (int i = 0; i < 64; i++) {
+        String table = "db.t" + (i % 16);
+        futures.add(
+            pool.submit(
+                () -> {
+                  start.await();
+                  return config.tableConfig(table);
+                }));
+      }
+      start.countDown();
+      for (java.util.concurrent.Future<?> future : futures) {
+        assertThat(future.get()).isNotNull();
+      }
+      pool.shutdown();
+    }
+  }
+
+  @Test
   public void testHardDeleteCustomField() {
     Map<String, String> props =
         ImmutableMap.<String, String>builder()

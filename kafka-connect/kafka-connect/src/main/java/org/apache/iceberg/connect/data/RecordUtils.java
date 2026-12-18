@@ -222,7 +222,8 @@ class RecordUtils {
                 identifierFieldIds,
                 upsertMode,
                 hardDelete,
-                hardDeleteField);
+                hardDeleteField,
+                config.writerCloseThreads());
       }
     } else if (table.spec().isUnpartitioned()) {
       writer =

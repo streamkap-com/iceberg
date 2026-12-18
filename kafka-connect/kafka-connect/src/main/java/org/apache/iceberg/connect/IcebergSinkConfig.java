@@ -91,6 +91,9 @@ public class IcebergSinkConfig extends AbstractConfig {
       "iceberg.tables.schema-case-insensitive";
   private static final String TABLES_DEBEZIUM_TEMPORAL_TYPES_ENABLED_PROP =
       "iceberg.tables.debezium-temporal-types-enabled";
+  private static final String TABLES_WRITER_CLOSE_THREADS_PROP =
+      "iceberg.tables.writer-close-threads";
+  private static final int TABLES_WRITER_CLOSE_THREADS_DEFAULT = 1;
   private static final String CONTROL_TOPIC_PROP = "iceberg.control.topic";
   private static final String CONTROL_GROUP_ID_PREFIX_PROP = "iceberg.control.group-id-prefix";
   private static final String COMMIT_INTERVAL_MS_PROP = "iceberg.control.commit.interval-ms";
@@ -114,8 +117,7 @@ public class IcebergSinkConfig extends AbstractConfig {
   public static final int SCHEMA_UPDATE_RETRIES = 2; // 3 total attempts
   public static final int CREATE_TABLE_RETRIES = 2; // 3 total attempts
 
-  private static final String TABLES_COMPACTION_ENABLED_PROP =
-      "iceberg.tables.compaction.enabled";
+  private static final String TABLES_COMPACTION_ENABLED_PROP = "iceberg.tables.compaction.enabled";
   private static final String TABLES_COMPACTION_TARGET_FILE_SIZE_BYTES_PROP =
       "iceberg.tables.compaction.target-file-size-bytes";
   private static final long TABLES_COMPACTION_TARGET_FILE_SIZE_BYTES_DEFAULT =
@@ -134,6 +136,24 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final String TABLES_COMPACTION_RETAIN_LAST_PROP =
       "iceberg.tables.compaction.retain-last";
   private static final int TABLES_COMPACTION_RETAIN_LAST_DEFAULT = 1;
+  private static final String TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_PROP =
+      "iceberg.tables.compaction.equality-delete-record-threshold";
+  private static final long TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_DEFAULT = 50_000L;
+  private static final String TABLES_COMPACTION_DELETE_FILE_THRESHOLD_PROP =
+      "iceberg.tables.compaction.delete-file-threshold";
+  private static final int TABLES_COMPACTION_DELETE_FILE_THRESHOLD_DEFAULT = 1_000;
+  private static final String TABLES_COMPACTION_MAX_REWRITE_BYTES_PROP =
+      "iceberg.tables.compaction.max-rewrite-bytes";
+  private static final String TABLES_COMPACTION_THREADS_PROP = "iceberg.tables.compaction.threads";
+  private static final String TABLES_EQ_DELETE_RESOLVER_ENABLED_PROP =
+      "iceberg.tables.equality-delete-resolver.enabled";
+  private static final String TABLES_EQ_DELETE_RESOLVER_THREADS_PROP =
+      "iceberg.tables.equality-delete-resolver.threads";
+  private static final String TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP =
+      "iceberg.tables.equality-delete-resolver.branch";
+  private static final String TABLES_EQ_DELETE_RESOLVER_KEY_CACHE_BYTES_PROP =
+      "iceberg.tables.equality-delete-resolver.key-cache-bytes";
+  private static final int TABLES_COMPACTION_THREADS_DEFAULT = 1;
 
   private static final String COORDINATOR_EXECUTOR_KEEP_ALIVE_TIMEOUT_MS =
       "iceberg.coordinator-executor-keep-alive-timeout-ms";
@@ -253,6 +273,15 @@ public class IcebergSinkConfig extends AbstractConfig {
         Importance.MEDIUM,
         "Set to true to add any missing record fields to the table schema, false otherwise");
     configDef.define(
+        TABLES_WRITER_CLOSE_THREADS_PROP,
+        ConfigDef.Type.INT,
+        TABLES_WRITER_CLOSE_THREADS_DEFAULT,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Threads used to close the per-partition writers of a partitioned upsert/CDC table, "
+            + "default is 1 (serial). Each close is a final object store upload, so a value above 1 "
+            + "shortens commits and task stops for tables that write to many partitions");
+    configDef.define(
         CATALOG_NAME_PROP,
         ConfigDef.Type.STRING,
         DEFAULT_CATALOG_NAME,
@@ -354,6 +383,68 @@ public class IcebergSinkConfig extends AbstractConfig {
         TABLES_COMPACTION_RETAIN_LAST_DEFAULT,
         Importance.MEDIUM,
         "Number of most recent snapshots to retain when expiring snapshots after compaction");
+    configDef.define(
+        TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_PROP,
+        ConfigDef.Type.LONG,
+        TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_DEFAULT,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Rewrite a data file regardless of its size once the equality-delete rows applied to it "
+            + "reach this count");
+    configDef.define(
+        TABLES_COMPACTION_DELETE_FILE_THRESHOLD_PROP,
+        ConfigDef.Type.INT,
+        TABLES_COMPACTION_DELETE_FILE_THRESHOLD_DEFAULT,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Rewrite a data file regardless of its size once the delete files applied to it reach "
+            + "this count");
+    configDef.define(
+        TABLES_COMPACTION_MAX_REWRITE_BYTES_PROP,
+        ConfigDef.Type.LONG,
+        Long.MAX_VALUE,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Maximum bytes of data files to rewrite in a single compaction run");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_ENABLED_PROP,
+        ConfigDef.Type.BOOLEAN,
+        false,
+        Importance.LOW,
+        "Commit to the equality-delete-resolver branch, turn its equality deletes into position "
+            + "deletes after every commit, then fast-forward the commit branch (main by default), "
+            + "so readers never see an equality delete (BigQuery fails past 100k per data file)");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_THREADS_PROP,
+        ConfigDef.Type.INT,
+        8,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Threads the equality-delete resolver uses to scan data files' key columns");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_KEY_CACHE_BYTES_PROP,
+        ConfigDef.Type.LONG,
+        1L << 30,
+        ConfigDef.Range.atLeast(0),
+        Importance.LOW,
+        "Heap the equality-delete resolver may use to cache data files' key columns, so a later "
+            + "resolve reads only files it has not seen; 0 disables");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP,
+        ConfigDef.Type.STRING,
+        "streamkap-ingest",
+        Importance.LOW,
+        "Branch the sink and the compactor commit to when the equality-delete resolver is enabled; "
+            + "created from the commit branch head when missing");
+    configDef.define(
+        TABLES_COMPACTION_THREADS_PROP,
+        ConfigDef.Type.INT,
+        TABLES_COMPACTION_THREADS_DEFAULT,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Threads used to rewrite file groups in a compaction run, default is 1 (serial, on the "
+            + "coordinator thread). Groups are per partition, so a value above 1 shortens compaction "
+            + "of tables that touch many partitions; each thread holds one group's writer and deletes");
     return configDef;
   }
 
@@ -363,7 +454,8 @@ public class IcebergSinkConfig extends AbstractConfig {
   private final Map<String, String> kafkaProps;
   private final Map<String, String> autoCreateProps;
   private final Map<String, String> writeProps;
-  private final Map<String, TableSinkConfig> tableConfigMap = Maps.newHashMap();
+  // the coordinator commits tables on parallel committer threads, all reading this cache
+  private final Map<String, TableSinkConfig> tableConfigMap = Maps.newConcurrentMap();
   private final JsonConverter jsonConverter;
 
   public IcebergSinkConfig(Map<String, String> originalProps) {
@@ -606,6 +698,10 @@ public class IcebergSinkConfig extends AbstractConfig {
     return getBoolean(TABLES_SCHEMA_CASE_INSENSITIVE_PROP);
   }
 
+  public int writerCloseThreads() {
+    return getInt(TABLES_WRITER_CLOSE_THREADS_PROP);
+  }
+
   public boolean compactionEnabled() {
     return getBoolean(TABLES_COMPACTION_ENABLED_PROP);
   }
@@ -632,6 +728,38 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public int compactionRetainLast() {
     return getInt(TABLES_COMPACTION_RETAIN_LAST_PROP);
+  }
+
+  public long compactionEqualityDeleteRecordThreshold() {
+    return getLong(TABLES_COMPACTION_EQUALITY_DELETE_RECORD_THRESHOLD_PROP);
+  }
+
+  public int compactionDeleteFileThreshold() {
+    return getInt(TABLES_COMPACTION_DELETE_FILE_THRESHOLD_PROP);
+  }
+
+  public long compactionMaxRewriteBytes() {
+    return getLong(TABLES_COMPACTION_MAX_REWRITE_BYTES_PROP);
+  }
+
+  public int compactionThreads() {
+    return getInt(TABLES_COMPACTION_THREADS_PROP);
+  }
+
+  public boolean equalityDeleteResolverEnabled() {
+    return getBoolean(TABLES_EQ_DELETE_RESOLVER_ENABLED_PROP);
+  }
+
+  public int equalityDeleteResolverThreads() {
+    return getInt(TABLES_EQ_DELETE_RESOLVER_THREADS_PROP);
+  }
+
+  public long equalityDeleteResolverKeyCacheBytes() {
+    return getLong(TABLES_EQ_DELETE_RESOLVER_KEY_CACHE_BYTES_PROP);
+  }
+
+  public String equalityDeleteResolverBranch() {
+    return getString(TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP);
   }
 
   public JsonConverter jsonConverter() {

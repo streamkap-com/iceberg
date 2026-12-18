@@ -21,12 +21,14 @@ package org.apache.iceberg.connect;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.File;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
+import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
@@ -43,25 +45,44 @@ public class TestContext {
   public static final ObjectMapper MAPPER = new ObjectMapper();
   public static final int CONNECT_PORT = 8083;
 
-  private static final int MINIO_PORT = 9000;
+  private static final int S3_PORT = 9000;
   private static final int CATALOG_PORT = 8181;
   private static final String BOOTSTRAP_SERVERS = "localhost:29092";
-  private static final String AWS_ACCESS_KEY = "minioadmin";
-  private static final String AWS_SECRET_KEY = "minioadmin";
+  private static final String AWS_ACCESS_KEY = "admin";
+  private static final String AWS_SECRET_KEY = "password";
   private static final String AWS_REGION = "us-east-1";
 
   public static synchronized TestContext instance() {
     if (instance == null) {
-      instance = new TestContext();
+      instance = new TestContext(ImmutableMap.of());
     }
     return instance;
   }
 
-  private TestContext() {
+  /**
+   * Streamkap: the stack with extra compose override files (e.g. {@code
+   * docker/docker-compose.gcs.yml}) and variables for their interpolation. Only the first call of a
+   * JVM starts the stack, so a class that needs overrides runs in its own Gradle task.
+   */
+  public static synchronized TestContext instance(
+      Map<String, String> composeEnv, String... overrideFiles) {
+    if (instance == null) {
+      instance = new TestContext(composeEnv, overrideFiles);
+    }
+    return instance;
+  }
+
+  private TestContext(Map<String, String> composeEnv, String... overrideFiles) {
+    List<File> files = Lists.newArrayList(new File("./docker/docker-compose.yml"));
+    for (String overrideFile : overrideFiles) {
+      files.add(new File(overrideFile));
+    }
     ComposeContainer container =
-        new ComposeContainer(new File("./docker/docker-compose.yml"))
+        new ComposeContainer(files)
+            .withEnv(composeEnv)
             .withStartupTimeout(Duration.ofMinutes(2))
-            .waitingFor("connect", Wait.forHttp("/connectors"));
+            .waitingFor("connect", Wait.forHttp("/connectors"))
+            .waitingFor("iceberg", Wait.forHealthcheck());
     container.start();
   }
 
@@ -82,7 +103,7 @@ public class TestContext {
         ImmutableMap.<String, String>builder()
             .put(CatalogProperties.URI, localCatalogUri)
             .put(CatalogProperties.FILE_IO_IMPL, "org.apache.iceberg.aws.s3.S3FileIO")
-            .put("s3.endpoint", "http://localhost:" + MINIO_PORT)
+            .put("s3.endpoint", "http://localhost:" + S3_PORT)
             .put("s3.access-key-id", AWS_ACCESS_KEY)
             .put("s3.secret-access-key", AWS_SECRET_KEY)
             .put("s3.path-style-access", "true")
@@ -100,7 +121,7 @@ public class TestContext {
         .put(
             "iceberg.catalog." + CatalogProperties.FILE_IO_IMPL,
             "org.apache.iceberg.aws.s3.S3FileIO")
-        .put("iceberg.catalog.s3.endpoint", "http://minio:" + MINIO_PORT)
+        .put("iceberg.catalog.s3.endpoint", "http://object-store:" + S3_PORT)
         .put("iceberg.catalog.s3.access-key-id", AWS_ACCESS_KEY)
         .put("iceberg.catalog.s3.secret-access-key", AWS_SECRET_KEY)
         .put("iceberg.catalog.s3.path-style-access", true)
