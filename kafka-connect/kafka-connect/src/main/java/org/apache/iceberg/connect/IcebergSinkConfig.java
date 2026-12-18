@@ -91,6 +91,9 @@ public class IcebergSinkConfig extends AbstractConfig {
       "iceberg.tables.schema-case-insensitive";
   private static final String TABLES_DEBEZIUM_TEMPORAL_TYPES_ENABLED_PROP =
       "iceberg.tables.debezium-temporal-types-enabled";
+  private static final String TABLES_WRITER_CLOSE_THREADS_PROP =
+      "iceberg.tables.writer-close-threads";
+  private static final int TABLES_WRITER_CLOSE_THREADS_DEFAULT = 1;
   private static final String CONTROL_TOPIC_PROP = "iceberg.control.topic";
   private static final String CONTROL_GROUP_ID_PREFIX_PROP = "iceberg.control.group-id-prefix";
   private static final String COMMIT_INTERVAL_MS_PROP = "iceberg.control.commit.interval-ms";
@@ -252,6 +255,15 @@ public class IcebergSinkConfig extends AbstractConfig {
         false,
         Importance.MEDIUM,
         "Set to true to add any missing record fields to the table schema, false otherwise");
+    configDef.define(
+        TABLES_WRITER_CLOSE_THREADS_PROP,
+        ConfigDef.Type.INT,
+        TABLES_WRITER_CLOSE_THREADS_DEFAULT,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Threads used to close the per-partition writers of a partitioned upsert/CDC table, "
+            + "default is 1 (serial). Each close is a final object store upload, so a value above 1 "
+            + "shortens commits and task stops for tables that write to many partitions");
     configDef.define(
         CATALOG_NAME_PROP,
         ConfigDef.Type.STRING,
@@ -604,6 +616,10 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public boolean schemaCaseInsensitive() {
     return getBoolean(TABLES_SCHEMA_CASE_INSENSITIVE_PROP);
+  }
+
+  public int writerCloseThreads() {
+    return getInt(TABLES_WRITER_CLOSE_THREADS_PROP);
   }
 
   public boolean compactionEnabled() {
