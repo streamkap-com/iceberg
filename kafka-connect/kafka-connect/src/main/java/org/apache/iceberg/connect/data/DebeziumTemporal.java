@@ -18,6 +18,7 @@
  */
 package org.apache.iceberg.connect.data;
 
+import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -116,15 +117,100 @@ final class DebeziumTemporal {
     if (infinity != null) {
       return infinity;
     }
-    OffsetDateTime parsed =
-        OffsetDateTime.parse(str, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
-            .withOffsetSameInstant(ZoneOffset.UTC);
+    OffsetDateTime parsed = fastParse(str);
+    if (parsed == null) {
+      parsed =
+          OffsetDateTime.parse(str, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+              .withOffsetSameInstant(ZoneOffset.UTC);
+    }
     if (parsed.isBefore(MIN_TIMESTAMP)) {
       return MIN_TIMESTAMP;
     } else if (parsed.isAfter(MAX_TIMESTAMP)) {
       return MAX_TIMESTAMP;
     }
     return parsed;
+  }
+
+  /**
+   * Hand parser for the common Debezium shape {@code yyyy-MM-ddTHH:mm:ss[.f{1,9}](Z|+HH:MM)}: the
+   * JDK formatter costs ~20x more per value and dominated CPU on wide snapshot tables. Returns the
+   * value in UTC, or null for anything else (including invalid dates or offsets) so the caller
+   * falls back to {@link DateTimeFormatter#ISO_OFFSET_DATE_TIME} with its exact result and
+   * exceptions.
+   */
+  private static OffsetDateTime fastParse(String str) {
+    int len = str.length();
+    if (len < 20
+        || str.charAt(4) != '-'
+        || str.charAt(7) != '-'
+        || str.charAt(10) != 'T'
+        || str.charAt(13) != ':'
+        || str.charAt(16) != ':') {
+      return null;
+    }
+    int year = digits(str, 0, 4);
+    int month = digits(str, 5, 2);
+    int day = digits(str, 8, 2);
+    int hour = digits(str, 11, 2);
+    int minute = digits(str, 14, 2);
+    int second = digits(str, 17, 2);
+    if (year <= 0 || (month | day | hour | minute | second) < 0) {
+      return null;
+    }
+    int pos = 19;
+    int nano = 0;
+    if (str.charAt(pos) == '.') {
+      int start = ++pos;
+      while (pos < len && str.charAt(pos) >= '0' && str.charAt(pos) <= '9') {
+        pos++;
+      }
+      int width = pos - start;
+      if (width < 1 || width > 9) {
+        return null;
+      }
+      nano = digits(str, start, width);
+      for (int i = width; i < 9; i++) {
+        nano *= 10;
+      }
+    }
+    int sign;
+    if (pos == len - 1 && str.charAt(pos) == 'Z') {
+      sign = 0;
+    } else if (pos == len - 6
+        && (str.charAt(pos) == '+' || str.charAt(pos) == '-')
+        && str.charAt(pos + 3) == ':') {
+      sign = str.charAt(pos) == '-' ? -1 : 1;
+    } else {
+      return null;
+    }
+    try {
+      ZoneOffset offset = ZoneOffset.UTC;
+      if (sign != 0) {
+        int offsetHours = digits(str, pos + 1, 2);
+        int offsetMinutes = digits(str, pos + 4, 2);
+        if ((offsetHours | offsetMinutes) < 0) {
+          return null;
+        }
+        offset = ZoneOffset.ofHoursMinutes(sign * offsetHours, sign * offsetMinutes);
+      }
+      return OffsetDateTime.of(year, month, day, hour, minute, second, nano, offset)
+          .withOffsetSameInstant(ZoneOffset.UTC);
+    } catch (DateTimeException e) {
+      return null;
+    }
+  }
+
+  /** Parses {@code count} ASCII digits starting at {@code start}, or returns -1. */
+  private static int digits(String str, int start, int count) {
+    int value = 0;
+    for (int i = start; i < start + count; i++) {
+      char ch = str.charAt(i);
+      if (ch < '0' || ch > '9') {
+        return -1;
+      }
+      value = value * 10 + (ch - '0');
+    }
+    return value;
   }
 
   /** Returns the bound for "infinity" / "-infinity" (case-insensitive), otherwise null. */
