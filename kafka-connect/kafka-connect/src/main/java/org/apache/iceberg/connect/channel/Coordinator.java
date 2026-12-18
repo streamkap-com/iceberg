@@ -143,7 +143,9 @@ class Coordinator extends Channel {
     }
     this.commitsSinceCompaction = 0;
     if (config.equalityDeleteResolverEnabled()) {
-      this.resolver = new EqualityDeleteResolver(config.equalityDeleteResolverThreads());
+      this.resolver =
+          new EqualityDeleteResolver(
+              config.equalityDeleteResolverThreads(), config.equalityDeleteResolverKeyCacheBytes());
       this.resolverBranch = config.equalityDeleteResolverBranch();
     } else {
       this.resolver = null;

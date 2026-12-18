@@ -59,8 +59,10 @@ import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.SnapshotUtil;
 import org.apache.iceberg.util.StructLikeSet;
 import org.apache.iceberg.util.Tasks;
@@ -80,12 +82,26 @@ import org.slf4j.LoggerFactory;
 public class EqualityDeleteResolver {
   private static final Logger LOG = LoggerFactory.getLogger(EqualityDeleteResolver.class);
 
+  static final long DEFAULT_KEY_CACHE_BYTES = 1L << 30;
+
   private final int threads;
+  private final KeyColumnCache keyCache;
 
   public EqualityDeleteResolver(int threads) {
+    this(threads, DEFAULT_KEY_CACHE_BYTES);
+  }
+
+  /**
+   * @param keyCacheBytes heap for the key columns of data files already read (data files never
+   *     change, so a later resolve reads only new files); 0 disables
+   */
+  public EqualityDeleteResolver(int threads, long keyCacheBytes) {
     Preconditions.checkArgument(
         threads >= 1, "Invalid resolver threads: %s (must be >= 1)", threads);
+    Preconditions.checkArgument(
+        keyCacheBytes >= 0, "Invalid resolver key cache bytes: %s (must be >= 0)", keyCacheBytes);
     this.threads = threads;
+    this.keyCache = new KeyColumnCache(keyCacheBytes);
   }
 
   public Result resolve(Table table, String branch) {
@@ -104,8 +120,13 @@ public class EqualityDeleteResolver {
 
     // data file -> the equality-delete files that apply to it
     List<FileScanTask> targets = Lists.newArrayList();
+    // key-column bounds of every data file, to skip files that hold none of the deleted keys
+    List<String> keyColumns =
+        equalityDeletes.get(0).equalityFieldIds().stream()
+            .map(id -> table.schema().findColumnName(id))
+            .collect(Collectors.toList());
     try (CloseableIterable<FileScanTask> tasks =
-        table.newScan().useSnapshot(head.snapshotId()).planFiles()) {
+        table.newScan().useSnapshot(head.snapshotId()).includeColumnStats(keyColumns).planFiles()) {
       for (FileScanTask task : tasks) {
         if (task.deletes().stream().anyMatch(d -> d.content() == FileContent.EQUALITY_DELETES)) {
           targets.add(task);
@@ -162,6 +183,8 @@ public class EqualityDeleteResolver {
     List<DeleteFile> positionDeletes = Collections.synchronizedList(Lists.newArrayList());
     AtomicLong scannedRows = new AtomicLong();
     AtomicLong deletedRows = new AtomicLong();
+    AtomicLong skippedFiles = new AtomicLong();
+    AtomicLong cachedFiles = new AtomicLong();
     try {
       runParallel(
           targets,
@@ -171,15 +194,29 @@ public class EqualityDeleteResolver {
                     .filter(d -> d.content() == FileContent.EQUALITY_DELETES)
                     .map(d -> keysByDeleteFile.get(d.location()))
                     .collect(Collectors.toList());
+            if (noDeletedKeyInBounds(task.file(), keySets)) {
+              skippedFiles.incrementAndGet();
+              return;
+            }
             DeleteFile positions =
-                resolveFile(
-                    table,
-                    task.file(),
-                    keySets,
-                    writerFactory,
-                    fileFactory,
-                    scannedRows,
-                    deletedRows);
+                isLongKeyed(keySets)
+                    ? resolveLongKeyedFile(
+                        table,
+                        task.file(),
+                        keySets,
+                        writerFactory,
+                        fileFactory,
+                        scannedRows,
+                        deletedRows,
+                        cachedFiles)
+                    : resolveFile(
+                        table,
+                        task.file(),
+                        keySets,
+                        writerFactory,
+                        fileFactory,
+                        scannedRows,
+                        deletedRows);
             if (positions != null) {
               positionDeletes.add(positions);
             }
@@ -215,6 +252,8 @@ public class EqualityDeleteResolver {
             equalityDeletes.size(),
             deleteKeys.get(),
             targets.size(),
+            skippedFiles.get(),
+            cachedFiles.get(),
             scannedRows.get(),
             deletedRows.get(),
             positionDeletes.size(),
@@ -305,6 +344,90 @@ public class EqualityDeleteResolver {
     }
     set.seal();
     return set;
+  }
+
+  private static boolean isLongKeyed(List<KeySet> keySets) {
+    return keySets.stream().allMatch(set -> set instanceof LongKeySet);
+  }
+
+  /** A single integral key whose [lower, upper] bounds contain none of the deleted keys. */
+  private static boolean noDeletedKeyInBounds(DataFile dataFile, List<KeySet> keySets) {
+    if (!isLongKeyed(keySets) || dataFile.lowerBounds() == null || dataFile.upperBounds() == null) {
+      return false;
+    }
+    Types.NestedField key = keySets.get(0).schema().columns().get(0);
+    java.nio.ByteBuffer lowerBytes = dataFile.lowerBounds().get(key.fieldId());
+    java.nio.ByteBuffer upperBytes = dataFile.upperBounds().get(key.fieldId());
+    if (lowerBytes == null || upperBytes == null) {
+      return false;
+    }
+    long lower = ((Number) Conversions.fromByteBuffer(key.type(), lowerBytes)).longValue();
+    long upper = ((Number) Conversions.fromByteBuffer(key.type(), upperBytes)).longValue();
+    return keySets.stream().noneMatch(set -> ((LongKeySet) set).anyInRange(lower, upper));
+  }
+
+  /** Key column of a data file by row position, from the cache or read once and cached. */
+  private long[] keyColumn(Table table, DataFile dataFile, Schema keys, AtomicLong cachedFiles) {
+    long[] cached = keyCache.get(dataFile.location());
+    if (cached != null) {
+      cachedFiles.incrementAndGet();
+      return cached;
+    }
+    Schema projection = TypeUtil.join(keys, new Schema(MetadataColumns.ROW_POSITION));
+    long[] values = new long[(int) dataFile.recordCount()];
+    try (CloseableIterable<Record> rows = read(table, dataFile, projection)) {
+      for (Record row : rows) {
+        int pos = (int) (long) (Long) row.get(1, Long.class);
+        if (pos >= values.length) {
+          values = Arrays.copyOf(values, Math.max(pos + 1, values.length * 2));
+        }
+        values[pos] = ((Number) row.get(0)).longValue();
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    keyCache.put(dataFile.location(), values);
+    return values;
+  }
+
+  private DeleteFile resolveLongKeyedFile(
+      Table table,
+      DataFile dataFile,
+      List<KeySet> keySets,
+      GenericFileWriterFactory writerFactory,
+      OutputFileFactory fileFactory,
+      AtomicLong scannedRows,
+      AtomicLong deletedRows,
+      AtomicLong cachedFiles) {
+    long[] keys = keyColumn(table, dataFile, keySets.get(0).schema(), cachedFiles);
+    PositionDeleteWriter<Record> writer = null;
+    PositionDelete<Record> positionDelete = PositionDelete.create();
+    long matched = 0;
+    try {
+      for (int pos = 0; pos < keys.length; pos++) {
+        for (KeySet set : keySets) {
+          if (((LongKeySet) set).contains(keys[pos])) {
+            if (writer == null) {
+              writer = newPositionDeleteWriter(table, dataFile, writerFactory, fileFactory);
+            }
+            writer.write(positionDelete.set(dataFile.location(), pos));
+            matched++;
+            break;
+          }
+        }
+      }
+    } finally {
+      scannedRows.addAndGet(keys.length);
+      deletedRows.addAndGet(matched);
+      if (writer != null) {
+        try {
+          writer.close();
+        } catch (IOException e) {
+          throw new UncheckedIOException(e);
+        }
+      }
+    }
+    return writer == null ? null : writer.toDeleteFile();
   }
 
   private static DeleteFile resolveFile(
@@ -436,7 +559,18 @@ public class EqualityDeleteResolver {
     @Override
     boolean contains(Record row) {
       Object key = row.get(0);
-      return key != null && Arrays.binarySearch(values, ((Number) key).longValue()) >= 0;
+      return key != null && contains(((Number) key).longValue());
+    }
+
+    boolean contains(long key) {
+      return Arrays.binarySearch(values, key) >= 0;
+    }
+
+    /** Any deleted key in [lower, upper]: the first key at or above lower is at most upper. */
+    boolean anyInRange(long lower, long upper) {
+      int at = Arrays.binarySearch(values, lower);
+      int first = at >= 0 ? at : -at - 1;
+      return first < values.length && values[first] <= upper;
     }
 
     @Override
@@ -478,12 +612,47 @@ public class EqualityDeleteResolver {
     }
   }
 
+  /** LRU of data files' key columns by location, bounded by bytes; files never change. */
+  static class KeyColumnCache {
+    private final long maxBytes;
+    private final java.util.LinkedHashMap<String, long[]> values =
+        new java.util.LinkedHashMap<>(16, 0.75f, true);
+    private long usedBytes = 0;
+
+    KeyColumnCache(long maxBytes) {
+      this.maxBytes = maxBytes;
+    }
+
+    synchronized long[] get(String location) {
+      return values.get(location);
+    }
+
+    synchronized void put(String location, long[] keys) {
+      long bytes = 16L + 8L * keys.length;
+      if (maxBytes == 0 || bytes > maxBytes / 4) {
+        return;
+      }
+      long[] previous = values.put(location, keys);
+      if (previous != null) {
+        usedBytes -= 16L + 8L * previous.length;
+      }
+      usedBytes += bytes;
+      java.util.Iterator<Map.Entry<String, long[]>> eldest = values.entrySet().iterator();
+      while (usedBytes > maxBytes && eldest.hasNext()) {
+        usedBytes -= 16L + 8L * eldest.next().getValue().length;
+        eldest.remove();
+      }
+    }
+  }
+
   public static class Result {
-    static final Result EMPTY = new Result(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    static final Result EMPTY = new Result(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     private final int equalityDeleteFiles;
     private final long deleteKeys;
     private final int targetDataFiles;
+    private final long skippedFiles;
+    private final long cachedFiles;
     private final long scannedRows;
     private final long deletedRows;
     private final int positionDeleteFiles;
@@ -496,6 +665,8 @@ public class EqualityDeleteResolver {
         int equalityDeleteFiles,
         long deleteKeys,
         int targetDataFiles,
+        long skippedFiles,
+        long cachedFiles,
         long scannedRows,
         long deletedRows,
         int positionDeleteFiles,
@@ -506,6 +677,8 @@ public class EqualityDeleteResolver {
       this.equalityDeleteFiles = equalityDeleteFiles;
       this.deleteKeys = deleteKeys;
       this.targetDataFiles = targetDataFiles;
+      this.skippedFiles = skippedFiles;
+      this.cachedFiles = cachedFiles;
       this.scannedRows = scannedRows;
       this.deletedRows = deletedRows;
       this.positionDeleteFiles = positionDeleteFiles;
@@ -521,6 +694,16 @@ public class EqualityDeleteResolver {
 
     public long deletedRows() {
       return deletedRows;
+    }
+
+    /** Targets skipped because their key bounds hold no deleted key. */
+    public long skippedFiles() {
+      return skippedFiles;
+    }
+
+    /** Targets whose key column came from the cache, not storage. */
+    public long cachedFiles() {
+      return cachedFiles;
     }
 
     public long scannedRows() {
@@ -539,10 +722,12 @@ public class EqualityDeleteResolver {
     public String toString() {
       return String.format(
           Locale.ROOT,
-          "equality-delete files=%d keys=%d, target data files=%d scanned rows=%d deleted rows=%d, position-delete files=%d, plan %d ms load %d ms scan %d ms commit %d ms",
+          "equality-delete files=%d keys=%d, target data files=%d (skipped by bounds %d, key column cached %d) scanned rows=%d deleted rows=%d, position-delete files=%d, plan %d ms load %d ms scan %d ms commit %d ms",
           equalityDeleteFiles,
           deleteKeys,
           targetDataFiles,
+          skippedFiles,
+          cachedFiles,
           scannedRows,
           deletedRows,
           positionDeleteFiles,

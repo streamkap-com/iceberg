@@ -151,6 +151,8 @@ public class IcebergSinkConfig extends AbstractConfig {
       "iceberg.tables.equality-delete-resolver.threads";
   private static final String TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP =
       "iceberg.tables.equality-delete-resolver.branch";
+  private static final String TABLES_EQ_DELETE_RESOLVER_KEY_CACHE_BYTES_PROP =
+      "iceberg.tables.equality-delete-resolver.key-cache-bytes";
   private static final int TABLES_COMPACTION_THREADS_DEFAULT = 1;
 
   private static final String COORDINATOR_EXECUTOR_KEEP_ALIVE_TIMEOUT_MS =
@@ -420,6 +422,14 @@ public class IcebergSinkConfig extends AbstractConfig {
         Importance.LOW,
         "Threads the equality-delete resolver uses to scan data files' key columns");
     configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_KEY_CACHE_BYTES_PROP,
+        ConfigDef.Type.LONG,
+        1L << 30,
+        ConfigDef.Range.atLeast(0),
+        Importance.LOW,
+        "Heap the equality-delete resolver may use to cache data files' key columns, so a later "
+            + "resolve reads only files it has not seen; 0 disables");
+    configDef.define(
         TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP,
         ConfigDef.Type.STRING,
         "streamkap-ingest",
@@ -444,7 +454,8 @@ public class IcebergSinkConfig extends AbstractConfig {
   private final Map<String, String> kafkaProps;
   private final Map<String, String> autoCreateProps;
   private final Map<String, String> writeProps;
-  private final Map<String, TableSinkConfig> tableConfigMap = Maps.newHashMap();
+  // the coordinator commits tables on parallel committer threads, all reading this cache
+  private final Map<String, TableSinkConfig> tableConfigMap = Maps.newConcurrentMap();
   private final JsonConverter jsonConverter;
 
   public IcebergSinkConfig(Map<String, String> originalProps) {
@@ -741,6 +752,10 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public int equalityDeleteResolverThreads() {
     return getInt(TABLES_EQ_DELETE_RESOLVER_THREADS_PROP);
+  }
+
+  public long equalityDeleteResolverKeyCacheBytes() {
+    return getLong(TABLES_EQ_DELETE_RESOLVER_KEY_CACHE_BYTES_PROP);
   }
 
   public String equalityDeleteResolverBranch() {

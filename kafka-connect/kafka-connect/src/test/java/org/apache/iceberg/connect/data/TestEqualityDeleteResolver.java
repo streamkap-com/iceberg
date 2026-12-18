@@ -132,6 +132,52 @@ public class TestEqualityDeleteResolver {
   }
 
   @Test
+  public void testSecondResolveReadsKeyColumnsFromCache() throws IOException {
+    Table table = newTable("cache", PartitionSpec.unpartitioned());
+    EqualityDeleteResolver resolver = new EqualityDeleteResolver(2);
+    upsert(table, null, rows(0, 100, "v"));
+    upsert(table, null, ImmutableList.of(row(10, "u10"), row(200, "v200")));
+    EqualityDeleteResolver.Result first = resolver.resolve(table, null);
+    assertThat(first.cachedFiles()).isZero();
+
+    // the next commit hits the same old data file: its ids come from the cache
+    upsert(table, null, ImmutableList.of(row(20, "u20"), row(300, "v300")));
+    Map<Long, List<String>> before = readById(table);
+    EqualityDeleteResolver.Result second = resolver.resolve(table, null);
+
+    assertThat(second.cachedFiles()).isGreaterThan(0);
+    assertThat(readById(table)).isEqualTo(before);
+    assertThat(readById(table).get(20L)).containsExactly("u20");
+    assertThat(liveDeletes(table, FileContent.EQUALITY_DELETES)).isEmpty();
+
+    // cache off: same rows, nothing cached
+    upsert(table, null, ImmutableList.of(row(30, "u30")));
+    before = readById(table);
+    EqualityDeleteResolver.Result uncached = new EqualityDeleteResolver(2, 0).resolve(table, null);
+    assertThat(uncached.cachedFiles()).isZero();
+    assertThat(readById(table)).isEqualTo(before);
+  }
+
+  @Test
+  public void testDataFileWithoutDeletedKeysInItsBoundsIsSkipped() throws IOException {
+    Table table = newTable("bounds", PartitionSpec.unpartitioned());
+    EqualityDeleteResolver resolver = new EqualityDeleteResolver(1);
+    upsert(table, null, rows(0, 100, "a"));
+    upsert(table, null, rows(100, 100, "b"));
+    // deleted keys {50, 5000}: their range [50, 5000] overlaps both files, but only the first
+    // file holds a deleted key; the second ([100, 199]) is skipped without reading it
+    upsert(table, null, ImmutableList.of(row(50, "a50-2"), row(5000, "c")));
+    Map<Long, List<String>> before = readById(table);
+
+    EqualityDeleteResolver.Result result = resolver.resolve(table, null);
+
+    assertThat(result.skippedFiles()).isEqualTo(1);
+    assertThat(readById(table)).isEqualTo(before);
+    assertThat(readById(table).get(50L)).containsExactly("a50-2");
+    assertThat(liveDeletes(table, FileContent.EQUALITY_DELETES)).isEmpty();
+  }
+
+  @Test
   public void testNothingToResolve() throws IOException {
     Table table = newTable("empty", PartitionSpec.unpartitioned());
     assertThat(new EqualityDeleteResolver(1).resolve(table, null).equalityDeleteFiles()).isZero();
