@@ -22,10 +22,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
@@ -86,10 +82,9 @@ import org.slf4j.LoggerFactory;
  * Streamkap-owned (not upstream): how much {@code iceberg.tables.writer-close-threads} speeds up a
  * commit end to end through Kafka Connect when every object-store request has network latency.
  *
- * <p>Gated: runs only with {@code WRITER_CLOSE_LATENCY_IT=true} and {@code
- * COMPOSE_PROFILES=latency} (starts the Toxiproxy service of {@code docker/docker-compose.yml} in
- * front of the object store; Testcontainers runs the local {@code docker compose}, which inherits
- * the variable). Only the connector's S3 endpoint goes through the proxy; the REST catalog fixture
+ * <p>Gated: runs only with {@code WRITER_CLOSE_LATENCY_IT=true}. Sets the latency of the {@link
+ * TestContext} object-store proxy to {@code WRITER_CLOSE_LATENCY_MS} for the class, then restores
+ * the default. Only the connector's S3 endpoint goes through the proxy; the REST catalog fixture
  * and the test's own reads go straight to the object store.
  *
  * <p>Shape: an upsert table partitioned by {@code day(event_date)}, keys interleaved over the days
@@ -117,13 +112,9 @@ public class TestStreamkapWriterCloseLatency {
   private static final Logger LOG = LoggerFactory.getLogger(TestStreamkapWriterCloseLatency.class);
 
   private static final String DB = "streamkap_close_it";
-  private static final String TOXIPROXY_API = "http://localhost:8474";
-  private static final String PROXY_NAME = "object-store";
-  private static final int PROXY_PORT = 9100;
   private static final String CONTROL_TOPIC = "control-iceberg";
   private static final String BOOTSTRAP_SERVERS = "localhost:29092";
   private static final LocalDate FIRST_DAY = LocalDate.of(2024, 1, 1);
-  private static final HttpClient HTTP = HttpClient.newHttpClient();
   // one DATA_WRITTEN event lists every file of the commit (~2190 at 730 days): above 1 MB
   private static final int CONTROL_MAX_BYTES = 16 * 1024 * 1024;
 
@@ -170,37 +161,13 @@ public class TestStreamkapWriterCloseLatency {
             .get(10, TimeUnit.SECONDS);
       }
     }
-    Awaitility.await("Toxiproxy API at " + TOXIPROXY_API + " (run with COMPOSE_PROFILES=latency)")
-        .atMost(Duration.ofSeconds(60))
-        .pollInterval(Duration.ofSeconds(1))
-        .ignoreExceptions()
-        .until(() -> http("GET", "/version", null) == 200);
-    http("DELETE", "/proxies/" + PROXY_NAME, null);
-    int created =
-        http(
-            "POST",
-            "/proxies",
-            String.format(
-                Locale.ROOT,
-                "{\"name\":\"%s\",\"listen\":\"0.0.0.0:%d\",\"upstream\":\"object-store:9000\",\"enabled\":true}",
-                PROXY_NAME,
-                PROXY_PORT));
-    assertThat(created).isEqualTo(201);
     // delays every response from the object store by LATENCY_MS
-    int toxic =
-        http(
-            "POST",
-            "/proxies/" + PROXY_NAME + "/toxics",
-            String.format(
-                Locale.ROOT,
-                "{\"name\":\"latency\",\"type\":\"latency\",\"stream\":\"downstream\",\"toxicity\":1.0,\"attributes\":{\"latency\":%d,\"jitter\":0}}",
-                LATENCY_MS));
-    assertThat(toxic).isEqualTo(200);
+    context.setObjectStoreLatencyMs(LATENCY_MS);
   }
 
   @AfterAll
   public static void afterAll() {
-    http("DELETE", "/proxies/" + PROXY_NAME, null);
+    context.setObjectStoreLatencyMs(TestContext.DEFAULT_OBJECT_STORE_LATENCY_MS);
   }
 
   @Test
@@ -383,8 +350,6 @@ public class TestStreamkapWriterCloseLatency {
             .config("iceberg.tables.hard-delete-field", "__deleted")
             .config("iceberg.tables.writer-close-threads", threads);
     context.connectorCatalogProperties().forEach(config::config);
-    // only the connector's object-store traffic goes through the latency proxy
-    config.config("iceberg.catalog.s3.endpoint", "http://toxiproxy:" + PROXY_PORT);
     if (MAX_CONNECTIONS != null) {
       config.config("iceberg.catalog.http-client.apache.max-connections", MAX_CONNECTIONS);
     }
@@ -506,26 +471,6 @@ public class TestStreamkapWriterCloseLatency {
           .all()
           .get(10, TimeUnit.SECONDS);
     } catch (InterruptedException | ExecutionException | TimeoutException e) {
-      throw new RuntimeException(e);
-    }
-  }
-
-  private static int http(String method, String path, String body) {
-    try {
-      HttpRequest.Builder request =
-          HttpRequest.newBuilder(URI.create(TOXIPROXY_API + path))
-              .timeout(Duration.ofSeconds(10))
-              .header("Content-Type", "application/json");
-      request.method(
-          method,
-          body == null
-              ? HttpRequest.BodyPublishers.noBody()
-              : HttpRequest.BodyPublishers.ofString(body));
-      return HTTP.send(request.build(), HttpResponse.BodyHandlers.discarding()).statusCode();
-    } catch (IOException e) {
-      throw new UncheckedIOException(e);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
       throw new RuntimeException(e);
     }
   }

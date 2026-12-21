@@ -123,13 +123,11 @@ services:
       # Streamkap: the cp image default heap; the writer-close latency IT raises it for ~2k open writers
       KAFKA_HEAP_OPTS: ${CONNECT_HEAP_OPTS:--Xms256M -Xmx2G}
 
-  # Streamkap: latency in front of the object store for TestStreamkapWriterCloseLatency, which points
-  # only the connector's S3 endpoint at it; opt in with COMPOSE_PROFILES=latency, so the default
-  # stack never pulls it
+  # Streamkap: latency in front of the object store, so the connector sees cloud-like request times
+  # (TestContext points the connector's S3 endpoint at it and sets the latency; the REST catalog
+  # fixture and the tests' own reads go straight to the object store)
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:2.12.0
-    profiles:
-      - latency
     depends_on:
       object-store:
         condition: service_healthy
