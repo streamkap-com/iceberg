@@ -19,12 +19,17 @@
 package org.apache.iceberg.connect.channel;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DataOperations;
@@ -45,6 +50,7 @@ import org.apache.iceberg.connect.events.StartCommit;
 import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.connect.events.TopicPartitionOffset;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
+import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.types.Types.StructType;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -131,6 +137,97 @@ public class TestCoordinator extends ChannelTestBase {
     Snapshot sinkCommit = table.snapshot(ingest.parentId());
     assertThat(sinkCommit.summary()).containsEntry(COMMIT_ID_SNAPSHOT_PROP, commitId.toString());
     assertCommitComplete(2, commitId, ts);
+  }
+
+  @Test
+  public void testAsyncExpiryDoesNotBlockCommits() throws Exception {
+    when(config.compactionEnabled()).thenReturn(true);
+    when(config.compactionTargetFileSizeBytes()).thenReturn(512L * 1024 * 1024);
+    when(config.compactionMinSmallFiles()).thenReturn(100); // no rewrite, expiry only
+    when(config.compactionMaxFilesPerRun()).thenReturn(100);
+    when(config.compactionExpireSnapshots()).thenReturn(true);
+    when(config.compactionExpireAsync()).thenReturn(true);
+    when(config.compactionRetainLast()).thenReturn(1);
+    when(config.compactionEqualityDeleteRecordThreshold()).thenReturn(50_000L);
+    when(config.compactionDeleteFileThreshold()).thenReturn(1000);
+    when(config.compactionMaxRewriteBytes()).thenReturn(Long.MAX_VALUE);
+    when(config.compactionThreads()).thenReturn(1);
+    when(config.compactionCommitThreshold()).thenReturn(1);
+    when(config.commitIntervalMs()).thenReturn(0);
+    when(config.commitTimeoutMs()).thenReturn(Integer.MAX_VALUE);
+
+    // the expiry thread parks in loadTable until released
+    CountDownLatch expiryStarted = new CountDownLatch(1);
+    CountDownLatch releaseExpiry = new CountDownLatch(1);
+    AtomicInteger expiryLoads = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              if (Thread.currentThread().getName().startsWith("iceberg-expire-")) {
+                expiryLoads.incrementAndGet();
+                expiryStarted.countDown();
+                assertThat(releaseExpiry.await(30, TimeUnit.SECONDS)).isTrue();
+              }
+              return invocation.callRealMethod();
+            })
+        .when(catalog)
+        .loadTable(any());
+
+    Coordinator coordinator =
+        new Coordinator(
+            catalog, config, ImmutableList.of(), clientFactory, mock(SinkTaskContext.class));
+    coordinator.start();
+    initConsumer();
+
+    commitRound(coordinator, 1);
+    assertThat(expiryStarted.await(30, TimeUnit.SECONDS)).isTrue();
+
+    // expiry is parked: the next commit still lands, and its compaction run is skipped
+    commitRound(coordinator, 3);
+    table.refresh();
+    assertThat(table.snapshots()).hasSize(2);
+    long head = table.currentSnapshot().snapshotId();
+
+    releaseExpiry.countDown();
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (Iterables.size(table.snapshots()) > 1 && System.nanoTime() < deadline) {
+      Thread.sleep(50);
+      table.refresh();
+    }
+    assertThat(table.snapshots()).hasSize(1);
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(head);
+    assertThat(expiryLoads.get()).isEqualTo(1);
+    coordinator.terminate();
+  }
+
+  /** One START_COMMIT, DATA_WRITTEN, DATA_COMPLETE cycle; records start at the given offset. */
+  private void commitRound(Coordinator coordinator, long firstOffset) {
+    int sent = producer.history().size();
+    coordinator.process();
+    Event commitRequest = AvroUtil.decode(producer.history().get(sent).value());
+    assertThat(commitRequest.type()).isEqualTo(PayloadType.START_COMMIT);
+    UUID commitId = ((StartCommit) commitRequest.payload()).commitId();
+
+    Event written =
+        new Event(
+            config.connectGroupId(),
+            new DataWritten(
+                StructType.of(),
+                commitId,
+                TableReference.of("catalog", TableIdentifier.of("db", "tbl"), null),
+                ImmutableList.of(EventTestUtil.createDataFile()),
+                ImmutableList.of()));
+    consumer.addRecord(
+        new ConsumerRecord<>(CTL_TOPIC_NAME, 0, firstOffset, "key", AvroUtil.encode(written)));
+    Event complete =
+        new Event(
+            config.connectGroupId(),
+            new DataComplete(
+                commitId,
+                ImmutableList.of(
+                    new TopicPartitionOffset("topic", 1, firstOffset, EventTestUtil.now()))));
+    consumer.addRecord(
+        new ConsumerRecord<>(CTL_TOPIC_NAME, 0, firstOffset + 1, "key", AvroUtil.encode(complete)));
+    coordinator.process();
   }
 
   @Test

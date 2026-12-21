@@ -196,6 +196,14 @@ public class TableCompactor {
    * @return the result of the compaction
    */
   public CompactionResult compact(Table table, String branch) {
+    return compact(table, branch, expireAfterCompaction);
+  }
+
+  /**
+   * Same as {@link #compact(Table, String)}, with snapshot expiry only when {@code expire} is true;
+   * a caller that expires elsewhere passes false and calls {@link #expire(Table, String)} itself.
+   */
+  public CompactionResult compact(Table table, String branch, boolean expire) {
     long start = System.nanoTime();
     table.refresh();
 
@@ -229,12 +237,9 @@ public class TableCompactor {
     long swept = System.nanoTime();
     // expire on every check, not only after a rewrite: sink commits alone grow metadata.json
     int expiredSnapshots = 0;
-    if (expireAfterCompaction) {
+    if (expire) {
       try {
-        Snapshot head = branchHead(table, branch);
-        Map<String, String> offsetsBefore = head == null ? Map.of() : latestOffsets(table, head);
-        expiredSnapshots = expireSnapshots(table);
-        logOffsetsAfterExpiry(table, branch, offsetsBefore);
+        expiredSnapshots = expireCheckingOffsets(table, branch);
       } catch (Exception e) {
         LOG.warn(
             "Snapshot expiration failed for table {} (compaction itself succeeded). "
@@ -264,6 +269,33 @@ public class TableCompactor {
         (swept - rewritten) / 1_000_000,
         (done - swept) / 1_000_000);
     return new CompactionResult(filesRemoved, filesAdded, deleteFilesRemoved, expiredSnapshots);
+  }
+
+  /**
+   * Expires snapshots as {@link #compact(Table, String)} does, on its own: safe beside sink commits
+   * and resolver publishes, which only add snapshots, while no rewrite of this table is in flight.
+   *
+   * @return the number of expired snapshots
+   */
+  public int expire(Table table, String branch) {
+    long start = System.nanoTime();
+    table.refresh();
+    int expired = expireCheckingOffsets(table, branch);
+    LOG.info(
+        "Snapshot expiry for table {} branch {} took {} ms, {} snapshot(s) expired",
+        table.name(),
+        branch,
+        (System.nanoTime() - start) / 1_000_000,
+        expired);
+    return expired;
+  }
+
+  private int expireCheckingOffsets(Table table, String branch) {
+    Snapshot head = branchHead(table, branch);
+    Map<String, String> offsetsBefore = head == null ? Map.of() : latestOffsets(table, head);
+    int expired = expireSnapshots(table);
+    logOffsetsAfterExpiry(table, branch, offsetsBefore);
+    return expired;
   }
 
   /**

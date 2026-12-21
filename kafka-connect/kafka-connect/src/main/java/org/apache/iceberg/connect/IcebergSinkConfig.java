@@ -133,6 +133,8 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final int TABLES_COMPACTION_COMMIT_THRESHOLD_DEFAULT = 5;
   private static final String TABLES_COMPACTION_EXPIRE_SNAPSHOTS_PROP =
       "iceberg.tables.compaction.expire-snapshots";
+  private static final String TABLES_COMPACTION_EXPIRE_ASYNC_PROP =
+      "iceberg.tables.compaction.expire-async";
   private static final String TABLES_COMPACTION_RETAIN_LAST_PROP =
       "iceberg.tables.compaction.retain-last";
   private static final int TABLES_COMPACTION_RETAIN_LAST_DEFAULT = 1;
@@ -377,6 +379,14 @@ public class IcebergSinkConfig extends AbstractConfig {
         false,
         Importance.MEDIUM,
         "Set to true to expire old snapshots and delete unreferenced data files after compaction");
+    configDef.define(
+        TABLES_COMPACTION_EXPIRE_ASYNC_PROP,
+        ConfigDef.Type.BOOLEAN,
+        false,
+        Importance.LOW,
+        "Set to true to expire snapshots on a separate thread after the compaction rewrite, so "
+            + "commits continue during expiry; the next compaction run is skipped while it is "
+            + "still running. Default false expires on the coordinator thread and blocks commits");
     configDef.define(
         TABLES_COMPACTION_RETAIN_LAST_PROP,
         ConfigDef.Type.INT,
@@ -724,6 +734,10 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public boolean compactionExpireSnapshots() {
     return getBoolean(TABLES_COMPACTION_EXPIRE_SNAPSHOTS_PROP);
+  }
+
+  public boolean compactionExpireAsync() {
+    return getBoolean(TABLES_COMPACTION_EXPIRE_ASYNC_PROP);
   }
 
   public int compactionRetainLast() {

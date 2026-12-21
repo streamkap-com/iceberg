@@ -29,7 +29,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -91,6 +94,9 @@ class Coordinator extends Channel {
   private final int compactionCommitThreshold;
   private final EqualityDeleteResolver resolver;
   private final String resolverBranch;
+  // null: expiry runs inline in compact(), on the coordinator thread
+  private final ExecutorService expireExec;
+  private Future<?> expiry;
   private int commitsSinceCompaction;
   private volatile boolean terminated;
 
@@ -141,6 +147,7 @@ class Coordinator extends Channel {
       this.compactor = null;
       this.compactionCommitThreshold = 0;
     }
+    this.expireExec = expireExecutor(config);
     this.commitsSinceCompaction = 0;
     if (config.equalityDeleteResolverEnabled()) {
       this.resolver =
@@ -174,6 +181,17 @@ class Coordinator extends Channel {
           resolverBranch,
           config.equalityDeleteResolverThreads());
     }
+  }
+
+  /** One daemon thread for async snapshot expiry, or null to expire inline in compact(). */
+  private static ExecutorService expireExecutor(IcebergSinkConfig config) {
+    if (!config.compactionEnabled()
+        || !config.compactionExpireSnapshots()
+        || !config.compactionExpireAsync()) {
+      return null;
+    }
+    return Executors.newSingleThreadExecutor(
+        new ThreadFactoryBuilder().setDaemon(true).setNameFormat("iceberg-expire-%d").build());
   }
 
   /** The branch the sink and the compactor commit to: the resolver's branch when it is on. */
@@ -377,6 +395,14 @@ class Coordinator extends Channel {
       return;
     }
 
+    // a rewrite never overlaps an expiry of the same table; retried after the next commit
+    if (expiry != null && !expiry.isDone()) {
+      LOG.info(
+          "Compaction skipped after commit {}: snapshot expiry of the previous run still running",
+          commitState.currentCommitId());
+      return;
+    }
+
     commitsSinceCompaction = 0;
 
     // runs on the coordinator thread: no commit starts until every table here is compacted
@@ -393,7 +419,10 @@ class Coordinator extends Channel {
             tableIdentifier,
             branch,
             commitState.currentCommitId());
-        TableCompactor.CompactionResult result = compactor.compact(table, branch);
+        TableCompactor.CompactionResult result =
+            expireExec == null
+                ? compactor.compact(table, branch)
+                : compactor.compact(table, branch, false);
         if (result.hasChanges()) {
           resolveAndPublish(table, tableIdentifier, false);
         }
@@ -415,6 +444,41 @@ class Coordinator extends Channel {
         commitState.currentCommitId(),
         commitMap.size(),
         (System.nanoTime() - runStart) / 1_000_000);
+
+    if (expireExec != null) {
+      expiry = expireExec.submit(expireTask(commitState.currentCommitId(), commitMap.keySet()));
+    }
+  }
+
+  /** Expires each table on the expiry thread with its own Table instance; commits keep going. */
+  private Runnable expireTask(UUID commitId, Collection<TableReference> tableRefs) {
+    List<TableIdentifier> tables =
+        tableRefs.stream().map(TableReference::identifier).collect(Collectors.toList());
+    Map<TableIdentifier, String> branches = Maps.newHashMap();
+    tables.forEach(tableIdentifier -> branches.put(tableIdentifier, writeBranch(tableIdentifier)));
+    return () -> {
+      long runStart = System.nanoTime();
+      for (TableIdentifier tableIdentifier : tables) {
+        if (terminated) {
+          return;
+        }
+        long start = System.nanoTime();
+        try {
+          compactor.expire(catalog.loadTable(tableIdentifier), branches.get(tableIdentifier));
+        } catch (Exception e) {
+          LOG.warn(
+              "Snapshot expiry failed for table {} after {} ms, will retry on next compaction cycle",
+              tableIdentifier,
+              (System.nanoTime() - start) / 1_000_000,
+              e);
+        }
+      }
+      LOG.info(
+          "Snapshot expiry after commit {} done for {} table(s) in {} ms, commits were not blocked",
+          commitId,
+          tables.size(),
+          (System.nanoTime() - runStart) / 1_000_000);
+    };
   }
 
   private String offsetsToJson(Map<Integer, Long> offsets) {
@@ -678,6 +742,11 @@ class Coordinator extends Channel {
     this.terminated = true;
 
     exec.shutdownNow();
+    if (expireExec != null) {
+      // not awaited: expiry commits metadata before it deletes files, an interrupted delete leaves
+      // only unreferenced files, and the next leader expires again
+      expireExec.shutdownNow();
+    }
 
     // wait for coordinator termination, else cause the sink task to fail
     try {

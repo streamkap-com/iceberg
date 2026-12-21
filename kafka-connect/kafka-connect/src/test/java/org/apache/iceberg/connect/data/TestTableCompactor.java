@@ -561,6 +561,28 @@ public class TestTableCompactor {
   }
 
   @Test
+  public void testCompactWithoutExpiryThenExpireSeparately() throws IOException {
+    for (int batch = 0; batch < 3; batch++) {
+      writeRecords(batch * 10, 10);
+    }
+    long headBefore = table.currentSnapshot().snapshotId();
+    TableCompactor compactor =
+        new TableCompactor(512 * 1024 * 1024, 100, 100, true, 1, 50_000, 1000, Long.MAX_VALUE);
+
+    // expiry configured, but the caller expires elsewhere
+    TableCompactor.CompactionResult result = compactor.compact(table, null, false);
+    assertThat(result.snapshotsExpired()).isZero();
+    table.refresh();
+    assertThat(table.snapshots()).hasSize(3);
+
+    assertThat(compactor.expire(table, null)).isEqualTo(2);
+    table.refresh();
+    assertThat(table.snapshots()).hasSize(1);
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(headBefore);
+    assertThat(countRecords()).isEqualTo(30);
+  }
+
+  @Test
   public void testOffsetsSurviveCompactionAndExpiry() throws IOException {
     String offsetsKey = "kafka.connect.offsets.control-iceberg.cg-control-test";
     upsertCommit(table, null, rows(0, 10), Map.of(offsetsKey, "{\"0\":1}"));
