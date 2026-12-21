@@ -54,6 +54,8 @@ abstract class Channel {
   private final Map<Integer, Long> controlTopicOffsets = Maps.newHashMap();
   private final String producerId;
   private final Object maxRequestSize;
+  // Streamkap: time spent in consumer.poll, summed; the worker reports it per put batch
+  private long pollNanos;
 
   Channel(
       String name,
@@ -130,7 +132,7 @@ abstract class Channel {
   protected abstract boolean receive(Envelope envelope);
 
   protected void consumeAvailable(Duration pollDuration) {
-    ConsumerRecords<String, byte[]> records = consumer.poll(pollDuration);
+    ConsumerRecords<String, byte[]> records = poll(pollDuration);
     while (!records.isEmpty()) {
       records.forEach(
           record -> {
@@ -147,8 +149,22 @@ abstract class Channel {
               }
             }
           });
-      records = consumer.poll(pollDuration);
+      records = poll(pollDuration);
     }
+  }
+
+  private ConsumerRecords<String, byte[]> poll(Duration pollDuration) {
+    long start = System.nanoTime();
+    try {
+      return consumer.poll(pollDuration);
+    } finally {
+      pollNanos += System.nanoTime() - start;
+    }
+  }
+
+  /** Nanoseconds spent polling the control topic since this channel started. */
+  protected long pollNanos() {
+    return pollNanos;
   }
 
   protected Map<Integer, Long> controlTopicOffsets() {

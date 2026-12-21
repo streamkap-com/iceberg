@@ -52,6 +52,7 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
 import org.apache.iceberg.actions.RewriteFileGroup;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
+import org.apache.iceberg.connect.streamkap.LogEvery;
 import org.apache.iceberg.data.BaseDeleteLoader;
 import org.apache.iceberg.data.DeleteFilter;
 import org.apache.iceberg.data.DeleteLoader;
@@ -250,13 +251,15 @@ public class TableCompactor {
     }
 
     long done = System.nanoTime();
+    long expireMs = expire ? (done - swept) / 1_000_000 : 0;
     if (filesRemoved == 0 && deleteFilesRemoved == 0 && expiredSnapshots == 0) {
       LOG.info(
-          "No files to compact for table {}, plan {} ms, sweep {} ms",
+          "No files to compact for table {}, plan {} ms, sweep {} ms, expire {} ms",
           table.name(),
           (planned - start) / 1_000_000,
-          (swept - rewritten) / 1_000_000);
-      return CompactionResult.EMPTY;
+          (swept - rewritten) / 1_000_000,
+          expireMs);
+      return expireMs == 0 ? CompactionResult.EMPTY : new CompactionResult(0, 0, 0, 0, expireMs);
     }
 
     LOG.info(
@@ -268,7 +271,8 @@ public class TableCompactor {
         (rewritten - planned) / 1_000_000,
         (swept - rewritten) / 1_000_000,
         (done - swept) / 1_000_000);
-    return new CompactionResult(filesRemoved, filesAdded, deleteFilesRemoved, expiredSnapshots);
+    return new CompactionResult(
+        filesRemoved, filesAdded, deleteFilesRemoved, expiredSnapshots, expireMs);
   }
 
   /**
@@ -389,8 +393,17 @@ public class TableCompactor {
             .flatMap(group -> group.fileScanTasks().stream())
             .mapToLong(FileScanTask::length)
             .sum();
+    int leftOut = candidateFiles - plan.rewrittenFileCount();
+    String budgetCut;
+    if (leftOut <= 0) {
+      budgetCut = "none";
+    } else if (plan.rewrittenFileCount() >= maxFilesPerCompaction) {
+      budgetCut = leftOut + " file(s) left for later runs by max-files-per-run";
+    } else {
+      budgetCut = leftOut + " file(s) left for later runs by max-rewrite-bytes";
+    }
     LOG.info(
-        "Compaction plan for table {} branch {}: start snapshot {} sequence {}, {} data file(s) scanned, {} with deletes, max {} equality-delete rows on one file ({}), max {} delete files on one file, {} file(s) at equality-delete threshold {}, {} at delete-file threshold {}, {} below target size {}; {} candidate group(s) {} file(s), selected {} group(s) {} file(s) {} bytes (budget {} files, {} bytes), {} delete file(s) dropped with them, offsets carried {}",
+        "Compaction plan for table {} branch {}: start snapshot {} sequence {}, {} data file(s) scanned, {} with deletes, max {} equality-delete rows on one file ({}), max {} delete files on one file, {} file(s) at equality-delete threshold {}, {} at delete-file threshold {}, {} below target size {}; {} candidate group(s) {} file(s), selected {} group(s) {} file(s) {} bytes (budget {} files, {} bytes), budget cut: {}, {} delete file(s) dropped with them, offsets carried {}",
         table.name(),
         branch,
         plan.startSnapshot().snapshotId(),
@@ -413,6 +426,7 @@ public class TableCompactor {
         selectedBytes,
         maxFilesPerCompaction,
         maxRewriteBytes,
+        budgetCut,
         plan.danglingDeletes().size(),
         plan.offsets());
   }
@@ -422,13 +436,19 @@ public class TableCompactor {
     List<DataFile> addedFiles = Lists.newArrayList();
     CachingDeleteLoader deleteLoader =
         new CachingDeleteLoader(table.io()::newInputFile, DELETE_CACHE_MAX_BYTES);
+    // one line per run, flushed after the commit: where the rewrite time went, per group and file
+    LogEvery.Stats groupStats =
+        LogEvery.stats(
+                LOG, "Compaction per-group stats for table " + table.name() + ":", Long.MAX_VALUE)
+            .withTimers(
+                "rewrite_group", "file_open_footer", "file_read_filter_write", "writer_close");
     long rewriteStart = System.nanoTime();
     try {
       if (threads > 1 && plan.groups().size() > 1) {
-        addedFiles.addAll(rewriteInParallel(table, plan.groups(), deleteLoader));
+        addedFiles.addAll(rewriteInParallel(table, plan.groups(), deleteLoader, groupStats));
       } else {
         for (RewriteFileGroup group : plan.groups()) {
-          addedFiles.addAll(rewriteFiles(table, group, deleteLoader));
+          addedFiles.addAll(rewriteFiles(table, group, deleteLoader, groupStats));
         }
       }
     } catch (RuntimeException e) {
@@ -479,6 +499,7 @@ public class TableCompactor {
     }
 
     logRewrite(table, branch, plan, addedFiles, deleteLoader, rewriteMs, commitStart);
+    groupStats.flush();
     return addedFiles;
   }
 
@@ -799,7 +820,10 @@ public class TableCompactor {
    * finished are deleted and the failure is rethrown.
    */
   private List<DataFile> rewriteInParallel(
-      Table table, List<RewriteFileGroup> groups, DeleteLoader deleteLoader) {
+      Table table,
+      List<RewriteFileGroup> groups,
+      DeleteLoader deleteLoader,
+      LogEvery.Stats groupStats) {
     List<DataFile> added = Collections.synchronizedList(Lists.newArrayList());
     ExecutorService pool =
         ThreadPools.newFixedThreadPool("iceberg-compact", Math.min(threads, groups.size()));
@@ -808,7 +832,7 @@ public class TableCompactor {
           .executeWith(pool)
           .stopOnFailure()
           .throwFailureWhenFinished()
-          .run(group -> added.addAll(rewriteFiles(table, group, deleteLoader)));
+          .run(group -> added.addAll(rewriteFiles(table, group, deleteLoader, groupStats)));
     } catch (RuntimeException e) {
       deleteQuietly(table, Lists.newArrayList(added));
       throw e;
@@ -819,7 +843,8 @@ public class TableCompactor {
   }
 
   private List<DataFile> rewriteFiles(
-      Table table, RewriteFileGroup group, DeleteLoader deleteLoader) {
+      Table table, RewriteFileGroup group, DeleteLoader deleteLoader, LogEvery.Stats groupStats) {
+    long groupStart = System.nanoTime();
     Map<String, String> tableProps = Maps.newHashMap(table.properties());
     String formatStr =
         tableProps.getOrDefault(
@@ -870,6 +895,8 @@ public class TableCompactor {
             new CachingDeleteFilter(table.io(), task, tableSchema, deleteLoader);
         Schema readSchema = deleteFilter.requiredSchema();
         long[] readCount = {0};
+        long fileStart = System.nanoTime();
+        long opened = fileStart;
 
         try (CloseableIterable<Record> liveRecords =
             deleteFilter.filter(
@@ -880,7 +907,13 @@ public class TableCompactor {
                       return record;
                     }))) {
           long writtenCount = 0;
-          for (Record record : liveRecords) {
+          java.util.Iterator<Record> iterator = liveRecords.iterator();
+          // the first hasNext opens the file, reads its footer and loads its deletes
+          boolean any = iterator.hasNext();
+          opened = System.nanoTime();
+          groupStats.time("file_open_footer", opened - fileStart);
+          for (; any; any = iterator.hasNext()) {
+            Record record = iterator.next();
             // readSchema may append _pos for position deletes; write only the table columns
             writer.write(
                 readSchema.columns().size() == tableSchema.columns().size()
@@ -889,6 +922,8 @@ public class TableCompactor {
             writtenCount++;
           }
           skippedRecords += readCount[0] - writtenCount;
+        } finally {
+          groupStats.time("file_read_filter_write", System.nanoTime() - opened);
         }
       }
 
@@ -899,7 +934,10 @@ public class TableCompactor {
             table.name());
       }
 
+      long closeStart = System.nanoTime();
       WriteResult result = writer.complete();
+      groupStats.time("writer_close", System.nanoTime() - closeStart);
+      groupStats.time("rewrite_group", System.nanoTime() - groupStart);
       List<DataFile> newFiles = Lists.newArrayList(result.dataFiles());
 
       LOG.debug(
@@ -1162,13 +1200,29 @@ public class TableCompactor {
     private final int filesAdded;
     private final int deleteFilesRemoved;
     private final int snapshotsExpired;
+    private final long expireMs;
 
     CompactionResult(
         int filesRemoved, int filesAdded, int deleteFilesRemoved, int snapshotsExpired) {
+      this(filesRemoved, filesAdded, deleteFilesRemoved, snapshotsExpired, 0);
+    }
+
+    CompactionResult(
+        int filesRemoved,
+        int filesAdded,
+        int deleteFilesRemoved,
+        int snapshotsExpired,
+        long expireMs) {
       this.filesRemoved = filesRemoved;
       this.filesAdded = filesAdded;
       this.deleteFilesRemoved = deleteFilesRemoved;
       this.snapshotsExpired = snapshotsExpired;
+      this.expireMs = expireMs;
+    }
+
+    /** Time the inline snapshot expiry of this run took, 0 when it did not expire. */
+    public long expireMs() {
+      return expireMs;
     }
 
     public int filesRemoved() {

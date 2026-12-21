@@ -56,6 +56,7 @@ class PartitionedDeltaWriter extends BaseDeltaTaskWriter {
       boolean upsertMode,
       boolean hardDeleteEnabled,
       String hardDeleteField,
+      boolean keyOnlyDeletes,
       int closeThreads) {
     super(
         spec,
@@ -68,7 +69,8 @@ class PartitionedDeltaWriter extends BaseDeltaTaskWriter {
         identifierFieldIds,
         upsertMode,
         hardDeleteEnabled,
-        hardDeleteField);
+        hardDeleteField,
+        keyOnlyDeletes);
     this.writers = Maps.newHashMap();
     this.partitionKey = new PartitionKey(spec, schema);
     this.wrapper = new InternalRecordWrapper(schema.asStruct());
@@ -102,6 +104,11 @@ class PartitionedDeltaWriter extends BaseDeltaTaskWriter {
     }
     writers.clear();
     super.close();
+  }
+
+  @Override
+  int openPartitions() {
+    return writers.size();
   }
 
   @Override

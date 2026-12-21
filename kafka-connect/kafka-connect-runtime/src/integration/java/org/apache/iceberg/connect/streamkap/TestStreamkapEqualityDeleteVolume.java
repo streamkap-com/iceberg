@@ -198,6 +198,50 @@ public class TestStreamkapEqualityDeleteVolume {
   }
 
   /**
+   * The resolver shape above with {@code iceberg.tables.upsert-key-only-deletes}: every equality
+   * delete file the sink wrote holds only the id column, the resolver still turns them into
+   * position deletes, and the rows are exact.
+   */
+  @Test
+  public void testKeyOnlyDeletesWithResolver() {
+    sendRange(0, 2L * ROWS, 2, "r");
+    context.startConnector(
+        connectorConfig(
+            ImmutableMap.of(
+                "iceberg.tables.upsert-key-only-deletes",
+                true,
+                "iceberg.tables.equality-delete-resolver.enabled",
+                true,
+                "iceberg.tables.equality-delete-resolver.threads",
+                4)));
+    awaitTotalRecords(ROWS);
+
+    sendRange(1, 2L * ROWS, 2, "r");
+    sendRange(0, 2L * ROWS, 10, "u");
+    awaitTotalRecords(2L * ROWS + ROWS / 5);
+
+    Table table = catalog.loadTable(tableId);
+    report(table);
+
+    int idFieldId = table.schema().findField("id").fieldId();
+    List<DeleteFile> written = Lists.newArrayList();
+    for (Snapshot snapshot : table.snapshots()) {
+      for (DeleteFile delete : snapshot.addedDeleteFiles(table.io())) {
+        if (delete.content() == FileContent.EQUALITY_DELETES) {
+          written.add(delete);
+        }
+      }
+    }
+    assertThat(written).isNotEmpty();
+    assertThat(written)
+        .allSatisfy(d -> assertThat(d.valueCounts().keySet()).containsExactly(idFieldId));
+    assertThat(liveEqualityDeleteFiles(table)).isZero();
+    List<Long> ids = readIds(table);
+    assertThat(ids).hasSize((int) (2L * ROWS));
+    assertThat(ids).doesNotHaveDuplicates();
+  }
+
+  /**
    * Increasing keys again, but phase 2 also carries one update of an old row (id 0), as a streaming
    * change during a snapshot would: the phase-2 delete file's range now starts at 0, overlaps the
    * phase-1 file, and all of its rows apply, not just the one that matches.

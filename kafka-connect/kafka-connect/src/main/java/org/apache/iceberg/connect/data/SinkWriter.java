@@ -50,17 +50,27 @@ public class SinkWriter {
   private final IcebergWriterFactory writerFactory;
   private final Map<String, RecordWriter> writers;
   private final Map<TopicPartition, Offset> sourceOffsets;
+  private final TaskStats stats;
   private Pattern routePattern;
 
   public SinkWriter(Catalog catalog, IcebergSinkConfig config) {
     this.config = config;
-    this.writerFactory = new IcebergWriterFactory(catalog, config);
+    this.stats = TaskStats.create(config);
+    this.writerFactory = new IcebergWriterFactory(catalog, config, stats);
     this.writers = Maps.newHashMap();
     this.sourceOffsets = Maps.newHashMap();
   }
 
   public void close() {
     writers.values().forEach(RecordWriter::close);
+    stats.write().flush();
+    // files closed on revoke or stop, never answered in a commit
+    stats.close().flush();
+  }
+
+  /** This task's stats lines. */
+  public TaskStats stats() {
+    return stats;
   }
 
   public SinkWriterResult completeWrite() {
@@ -72,12 +82,26 @@ public class SinkWriter {
 
     writers.clear();
     sourceOffsets.clear();
+    stats.writersClosed();
 
     return new SinkWriterResult(writerResults, offsets);
   }
 
   public void save(Collection<SinkRecord> sinkRecords) {
+    if (!stats.isEnabled()) {
+      sinkRecords.forEach(this::save);
+      return;
+    }
+    int writersBefore = writers.size();
+    long start = System.nanoTime();
     sinkRecords.forEach(this::save);
+    long putNanos = System.nanoTime() - start;
+    int openPartitions = 0;
+    for (RecordWriter writer : writers.values()) {
+      openPartitions += writer.openPartitions();
+    }
+    stats.write().count(TaskStats.WRITERS_OPENED, Math.max(0, writers.size() - writersBefore));
+    stats.endBatch(sinkRecords.size(), putNanos, writers.size(), openPartitions);
   }
 
   private void save(SinkRecord record) {

@@ -57,10 +57,12 @@ import org.apache.iceberg.connect.data.EqualityDeleteResolver;
 import org.apache.iceberg.connect.data.TableCompactor;
 import org.apache.iceberg.connect.events.CommitComplete;
 import org.apache.iceberg.connect.events.CommitToTable;
+import org.apache.iceberg.connect.events.DataComplete;
 import org.apache.iceberg.connect.events.DataWritten;
 import org.apache.iceberg.connect.events.Event;
 import org.apache.iceberg.connect.events.StartCommit;
 import org.apache.iceberg.connect.events.TableReference;
+import org.apache.iceberg.connect.events.TopicPartitionOffset;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Streams;
@@ -73,6 +75,7 @@ import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.sink.SinkTaskContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 class Coordinator extends Channel {
 
@@ -99,6 +102,11 @@ class Coordinator extends Channel {
   private Future<?> expiry;
   private int commitsSinceCompaction;
   private volatile boolean terminated;
+  // Streamkap: phase breakdown of the commit in progress, one INFO line when it ends
+  private final Map<TopicPartition, String> partitionMembers;
+  private CommitPhases phases;
+  private CommitPhases lastPhases;
+  private long lastCommitEndNanos = -1;
 
   Coordinator(
       Catalog catalog,
@@ -114,6 +122,13 @@ class Coordinator extends Channel {
     this.totalPartitionCount =
         members.stream().mapToInt(desc -> desc.assignment().topicPartitions().size()).sum();
     this.members = members;
+    this.partitionMembers = Maps.newHashMap();
+    for (MemberDescription member : members) {
+      member
+          .assignment()
+          .topicPartitions()
+          .forEach(tp -> partitionMembers.put(tp, String.valueOf(member.clientId())));
+    }
     this.snapshotOffsetsProp =
         String.format(
             "kafka.connect.offsets.%s.%s", config.controlTopic(), config.connectGroupId());
@@ -227,7 +242,8 @@ class Coordinator extends Channel {
    * published branch to it. A failed resolve publishes nothing this cycle (the next one resolves
    * everything left); a failed fast-forward means the published branch moved outside the sink.
    */
-  private void resolveAndPublish(Table table, TableIdentifier tableIdentifier, boolean resolve) {
+  private void resolveAndPublish(
+      Table table, TableIdentifier tableIdentifier, boolean resolve, CommitPhases cycle) {
     if (resolver == null) {
       return;
     }
@@ -236,7 +252,14 @@ class Coordinator extends Channel {
     long start = System.nanoTime();
     if (resolve) {
       try {
-        EqualityDeleteResolver.Result result = resolver.resolve(table, resolverBranch);
+        EqualityDeleteResolver.Result result;
+        try {
+          result = resolver.resolve(table, resolverBranch);
+        } finally {
+          if (cycle != null) {
+            cycle.addResolve(System.nanoTime() - start);
+          }
+        }
         LOG.info(
             "Equality deletes resolved for table {} on {}: {}",
             tableIdentifier,
@@ -252,9 +275,13 @@ class Coordinator extends Channel {
         return;
       }
     }
+    long fastForwardStart = System.nanoTime();
     try {
       table.refresh();
       table.manageSnapshots().fastForwardBranch(publishedRef, resolverBranch).commit();
+      if (cycle != null) {
+        cycle.addFastForward(System.nanoTime() - fastForwardStart);
+      }
       LOG.info(
           "Published table {}: {} fast-forwarded to {} snapshot {} in {} ms",
           tableIdentifier,
@@ -277,6 +304,8 @@ class Coordinator extends Channel {
     if (commitState.isCommitIntervalReached()) {
       // send out begin commit
       commitState.startNewCommit();
+      phases =
+          new CommitPhases(commitState.currentCommitId(), totalPartitionCount, lastCommitEndNanos);
       Event event =
           new Event(config.connectGroupId(), new StartCommit(commitState.currentCommitId()));
       send(event);
@@ -289,6 +318,9 @@ class Coordinator extends Channel {
     consumeAvailable(POLL_DURATION);
 
     if (commitState.isCommitTimedOut()) {
+      if (phases != null) {
+        phases.answersEnded(true);
+      }
       logPartialCommit();
       commit(true);
     }
@@ -302,12 +334,31 @@ class Coordinator extends Channel {
         return true;
       case DATA_COMPLETE:
         commitState.addReady(envelope);
+        recordAnswer((DataComplete) envelope.event().payload());
         if (commitState.isCommitReady(totalPartitionCount)) {
+          if (phases != null) {
+            phases.answersEnded(false);
+          }
           commit(false);
         }
         return true;
     }
     return false;
+  }
+
+  /** A member's DATA_COMPLETE for the current commit: its answer latency for the phase line. */
+  private void recordAnswer(DataComplete dataComplete) {
+    if (phases == null || !phases.commitId().equals(dataComplete.commitId())) {
+      return;
+    }
+    List<TopicPartitionOffset> assignments = dataComplete.assignments();
+    String member =
+        assignments.isEmpty()
+            ? "unassigned"
+            : partitionMembers.getOrDefault(
+                new TopicPartition(assignments.get(0).topic(), assignments.get(0).partition()),
+                "unknown");
+    phases.memberAnswered(member, assignments.size());
   }
 
   /** Which members never answered: a task with no records has no worker and never answers. */
@@ -335,8 +386,10 @@ class Coordinator extends Channel {
   }
 
   private void commit(boolean partialCommit) {
+    String outcome = CommitPhases.FAILED;
     try {
       doCommit(partialCommit);
+      outcome = CommitPhases.OK;
     } catch (Exception e) {
       LOG.warn(
           "Commit failed, will try again next cycle, commit {} partial {} after {} ms",
@@ -346,22 +399,42 @@ class Coordinator extends Channel {
           e);
     } finally {
       commitState.endCurrentCommit();
+      if (phases != null) {
+        phases.finish(outcome, partialCommit);
+        LOG.info("{}", phases);
+        lastPhases = phases;
+        phases = null;
+      }
+      lastCommitEndNanos = System.nanoTime();
     }
+  }
+
+  /** The phase breakdown of the last finished commit, for tests. */
+  CommitPhases lastCommitPhases() {
+    return lastPhases;
   }
 
   private void doCommit(boolean partialCommit) {
     Map<TableReference, List<Envelope>> commitMap = commitState.tableCommitMap();
     OffsetDateTime validThroughTs = commitState.validThroughTs(partialCommit);
     long tablesStart = System.nanoTime();
+    CommitPhases cycle = phases;
 
-    Tasks.foreach(commitMap.entrySet())
-        .executeWith(exec)
-        .stopOnFailure()
-        .run(
-            entry -> {
-              commitToTable(
-                  entry.getKey(), entry.getValue(), controlTopicOffsets(), validThroughTs);
-            });
+    try {
+      Tasks.foreach(commitMap.entrySet())
+          .executeWith(exec)
+          .stopOnFailure()
+          .run(
+              entry -> {
+                commitToTable(
+                    entry.getKey(), entry.getValue(), controlTopicOffsets(), validThroughTs, cycle);
+              });
+    } finally {
+      if (cycle != null) {
+        cycle.tables(commitMap.size(), System.nanoTime() - tablesStart);
+      }
+    }
+    long completeStart = System.nanoTime();
 
     // we should only get here if all tables committed successfully...
     commitConsumerOffsets();
@@ -372,6 +445,9 @@ class Coordinator extends Channel {
             config.connectGroupId(),
             new CommitComplete(commitState.currentCommitId(), validThroughTs));
     send(event);
+    if (cycle != null) {
+      cycle.commitComplete(System.nanoTime() - completeStart);
+    }
 
     LOG.info(
         "Commit {} complete, committed to {} table(s), valid-through {}, partial {}, {} ms since start, table commits {} ms",
@@ -380,12 +456,12 @@ class Coordinator extends Channel {
         validThroughTs,
         partialCommit,
         commitState.elapsedMs(),
-        (System.nanoTime() - tablesStart) / 1_000_000);
+        (completeStart - tablesStart) / 1_000_000);
 
-    maybeCompact(commitMap);
+    maybeCompact(commitMap, cycle);
   }
 
-  private void maybeCompact(Map<TableReference, List<Envelope>> commitMap) {
+  private void maybeCompact(Map<TableReference, List<Envelope>> commitMap, CommitPhases cycle) {
     if (compactor == null || terminated) {
       return;
     }
@@ -407,6 +483,7 @@ class Coordinator extends Channel {
 
     // runs on the coordinator thread: no commit starts until every table here is compacted
     long runStart = System.nanoTime();
+    long inlineExpiryMs = 0;
     for (TableReference tableRef : commitMap.keySet()) {
       TableIdentifier tableIdentifier = tableRef.identifier();
       long start = System.nanoTime();
@@ -423,8 +500,9 @@ class Coordinator extends Channel {
             expireExec == null
                 ? compactor.compact(table, branch)
                 : compactor.compact(table, branch, false);
+        inlineExpiryMs += result.expireMs();
         if (result.hasChanges()) {
-          resolveAndPublish(table, tableIdentifier, false);
+          resolveAndPublish(table, tableIdentifier, false, null);
         }
         LOG.info(
             "Compaction result for table {}: {}, {} ms",
@@ -444,6 +522,9 @@ class Coordinator extends Channel {
         commitState.currentCommitId(),
         commitMap.size(),
         (System.nanoTime() - runStart) / 1_000_000);
+    if (cycle != null) {
+      cycle.compaction(System.nanoTime() - runStart, inlineExpiryMs, expireExec != null);
+    }
 
     if (expireExec != null) {
       expiry = expireExec.submit(expireTask(commitState.currentCommitId(), commitMap.keySet()));
@@ -456,7 +537,11 @@ class Coordinator extends Channel {
         tableRefs.stream().map(TableReference::identifier).collect(Collectors.toList());
     Map<TableIdentifier, String> branches = Maps.newHashMap();
     tables.forEach(tableIdentifier -> branches.put(tableIdentifier, writeBranch(tableIdentifier)));
+    Map<String, String> mdc = MDC.getCopyOfContextMap();
     return () -> {
+      if (mdc != null) {
+        MDC.setContextMap(mdc);
+      }
       long runStart = System.nanoTime();
       for (TableIdentifier tableIdentifier : tables) {
         if (terminated) {
@@ -494,7 +579,8 @@ class Coordinator extends Channel {
       TableReference tableReference,
       List<Envelope> envelopeList,
       Map<Integer, Long> controlTopicOffsets,
-      OffsetDateTime validThroughTs) {
+      OffsetDateTime validThroughTs,
+      CommitPhases cycle) {
     TableIdentifier tableIdentifier = tableReference.identifier();
     long start = System.nanoTime();
     Table table;
@@ -597,8 +683,11 @@ class Coordinator extends Channel {
         deleteFiles.forEach(deltaOp::addDeletes);
         deltaOp.commit();
       }
+      if (cycle != null) {
+        cycle.addTableCommit(System.nanoTime() - start);
+      }
 
-      resolveAndPublish(table, tableIdentifier, !deleteFiles.isEmpty());
+      resolveAndPublish(table, tableIdentifier, !deleteFiles.isEmpty(), cycle);
 
       Long snapshotId = latestSnapshot(table, branch).snapshotId();
       Event event =

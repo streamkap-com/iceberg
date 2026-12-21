@@ -21,6 +21,7 @@ package org.apache.iceberg.connect.data;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -48,6 +49,7 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.connect.streamkap.LogEvery;
 import org.apache.iceberg.data.GenericFileWriterFactory;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.deletes.PositionDelete;
@@ -112,11 +114,13 @@ public class EqualityDeleteResolver {
       return Result.EMPTY;
     }
     long start = System.nanoTime();
+    RunStats run = new RunStats(table.name(), ref);
 
-    List<DeleteFile> equalityDeletes = liveEqualityDeletes(table, head);
+    List<DeleteFile> equalityDeletes = liveEqualityDeletes(table, head, run);
     if (equalityDeletes.isEmpty()) {
       return Result.EMPTY;
     }
+    long manifestsRead = System.nanoTime();
 
     // data file -> the equality-delete files that apply to it
     List<FileScanTask> targets = Lists.newArrayList();
@@ -152,11 +156,17 @@ public class EqualityDeleteResolver {
     runParallel(
         toLoad,
         delete -> {
+          long loadStart = System.nanoTime();
           KeySet keys = loadKeys(table, delete);
+          long nanos = System.nanoTime() - loadStart;
+          run.loadBusyNanos.addAndGet(nanos);
+          run.files.time("delete_file_load", nanos);
           deleteKeys.addAndGet(keys.size());
           keysByDeleteFile.put(delete.location(), keys);
         });
     long loaded = System.nanoTime();
+    run.loadThreads = threadsFor(toLoad.size());
+    run.keyPath = keyPath(keysByDeleteFile.values());
 
     FileFormat deleteFormat =
         FileFormat.fromString(
@@ -181,44 +191,35 @@ public class EqualityDeleteResolver {
             .build();
 
     List<DeleteFile> positionDeletes = Collections.synchronizedList(Lists.newArrayList());
-    AtomicLong scannedRows = new AtomicLong();
-    AtomicLong deletedRows = new AtomicLong();
-    AtomicLong skippedFiles = new AtomicLong();
-    AtomicLong cachedFiles = new AtomicLong();
+    AtomicLong scannedRows = run.scannedRows;
+    AtomicLong deletedRows = run.deletedRows;
+    AtomicLong skippedFiles = run.skippedFiles;
+    AtomicLong cachedFiles = run.cachedFiles;
     try {
       runParallel(
           targets,
           task -> {
-            List<KeySet> keySets =
-                task.deletes().stream()
-                    .filter(d -> d.content() == FileContent.EQUALITY_DELETES)
-                    .map(d -> keysByDeleteFile.get(d.location()))
-                    .collect(Collectors.toList());
-            if (noDeletedKeyInBounds(task.file(), keySets)) {
-              skippedFiles.incrementAndGet();
-              return;
-            }
-            DeleteFile positions =
-                isLongKeyed(keySets)
-                    ? resolveLongKeyedFile(
-                        table,
-                        task.file(),
-                        keySets,
-                        writerFactory,
-                        fileFactory,
-                        scannedRows,
-                        deletedRows,
-                        cachedFiles)
-                    : resolveFile(
-                        table,
-                        task.file(),
-                        keySets,
-                        writerFactory,
-                        fileFactory,
-                        scannedRows,
-                        deletedRows);
-            if (positions != null) {
-              positionDeletes.add(positions);
+            long taskStart = System.nanoTime();
+            try {
+              List<KeySet> keySets =
+                  task.deletes().stream()
+                      .filter(d -> d.content() == FileContent.EQUALITY_DELETES)
+                      .map(d -> keysByDeleteFile.get(d.location()))
+                      .collect(Collectors.toList());
+              if (noDeletedKeyInBounds(task.file(), keySets, run)) {
+                skippedFiles.incrementAndGet();
+                return;
+              }
+              DeleteFile positions =
+                  isLongKeyed(keySets)
+                      ? resolveLongKeyedFile(
+                          table, task.file(), keySets, writerFactory, fileFactory, run)
+                      : resolveFile(table, task.file(), keySets, writerFactory, fileFactory, run);
+              if (positions != null) {
+                positionDeletes.add(positions);
+              }
+            } finally {
+              run.scanBusyNanos.addAndGet(System.nanoTime() - taskStart);
             }
           });
     } catch (RuntimeException e) {
@@ -226,6 +227,7 @@ public class EqualityDeleteResolver {
       throw e;
     }
     long scanned = System.nanoTime();
+    run.scanThreads = threadsFor(targets.size());
 
     RowDelta rowDelta = table.newRowDelta().validateFromSnapshot(head.snapshotId());
     rowDelta.validateDataFilesExist(
@@ -260,9 +262,29 @@ public class EqualityDeleteResolver {
             (planned - start) / 1_000_000,
             (loaded - planned) / 1_000_000,
             (scanned - loaded) / 1_000_000,
-            (committed - scanned) / 1_000_000);
+            (committed - scanned) / 1_000_000,
+            run.details((manifestsRead - start) / 1_000_000, loaded - planned, scanned - loaded));
     LOG.info("Resolved equality deletes for table {} branch {}: {}", table.name(), ref, result);
+    result.fileStats = run.files.flush();
     return result;
+  }
+
+  private int threadsFor(int items) {
+    return threads > 1 && items > 1 ? Math.min(threads, items) : 1;
+  }
+
+  /** Which membership path the run took: long for one integral key column, else generic. */
+  private static String keyPath(Collection<KeySet> keySets) {
+    if (keySets.isEmpty()) {
+      return "none";
+    }
+    KeySet first = keySets.iterator().next();
+    String types =
+        first.schema().columns().stream()
+            .map(column -> column.type().toString())
+            .collect(Collectors.joining(","));
+    boolean allLong = keySets.stream().allMatch(set -> set instanceof LongKeySet);
+    return (allLong ? "long" : "generic") + "(" + types + ")";
   }
 
   private <T> void runParallel(List<T> items, java.util.function.Consumer<T> work) {
@@ -302,9 +324,10 @@ public class EqualityDeleteResolver {
     return Map.of();
   }
 
-  private static List<DeleteFile> liveEqualityDeletes(Table table, Snapshot head) {
+  private static List<DeleteFile> liveEqualityDeletes(Table table, Snapshot head, RunStats run) {
     List<DeleteFile> deletes = Lists.newArrayList();
     for (ManifestFile manifest : head.deleteManifests(table.io())) {
+      run.deleteManifests++;
       try (ManifestReader<DeleteFile> reader =
           ManifestFiles.readDeleteManifest(manifest, table.io(), table.specs())) {
         for (DeleteFile delete : reader) {
@@ -351,38 +374,54 @@ public class EqualityDeleteResolver {
   }
 
   /** A single integral key whose [lower, upper] bounds contain none of the deleted keys. */
-  private static boolean noDeletedKeyInBounds(DataFile dataFile, List<KeySet> keySets) {
-    if (!isLongKeyed(keySets) || dataFile.lowerBounds() == null || dataFile.upperBounds() == null) {
+  private static boolean noDeletedKeyInBounds(
+      DataFile dataFile, List<KeySet> keySets, RunStats run) {
+    if (!isLongKeyed(keySets)) {
+      run.boundsIneligibleGenericKey.incrementAndGet();
       return false;
     }
     Types.NestedField key = keySets.get(0).schema().columns().get(0);
-    java.nio.ByteBuffer lowerBytes = dataFile.lowerBounds().get(key.fieldId());
-    java.nio.ByteBuffer upperBytes = dataFile.upperBounds().get(key.fieldId());
+    java.nio.ByteBuffer lowerBytes =
+        dataFile.lowerBounds() == null ? null : dataFile.lowerBounds().get(key.fieldId());
+    java.nio.ByteBuffer upperBytes =
+        dataFile.upperBounds() == null ? null : dataFile.upperBounds().get(key.fieldId());
     if (lowerBytes == null || upperBytes == null) {
+      run.boundsIneligibleNoBounds.incrementAndGet();
       return false;
     }
+    run.boundsChecked.incrementAndGet();
     long lower = ((Number) Conversions.fromByteBuffer(key.type(), lowerBytes)).longValue();
     long upper = ((Number) Conversions.fromByteBuffer(key.type(), upperBytes)).longValue();
     return keySets.stream().noneMatch(set -> ((LongKeySet) set).anyInRange(lower, upper));
   }
 
   /** Key column of a data file by row position, from the cache or read once and cached. */
-  private long[] keyColumn(Table table, DataFile dataFile, Schema keys, AtomicLong cachedFiles) {
+  private long[] keyColumn(Table table, DataFile dataFile, Schema keys, RunStats run) {
     long[] cached = keyCache.get(dataFile.location());
     if (cached != null) {
-      cachedFiles.incrementAndGet();
+      run.cachedFiles.incrementAndGet();
       return cached;
     }
+    run.cacheMiss(keyCache.missReason(dataFile.location(), dataFile.recordCount()));
     Schema projection = TypeUtil.join(keys, new Schema(MetadataColumns.ROW_POSITION));
     long[] values = new long[(int) dataFile.recordCount()];
+    long openStart = System.nanoTime();
     try (CloseableIterable<Record> rows = read(table, dataFile, projection)) {
-      for (Record row : rows) {
+      java.util.Iterator<Record> iterator = rows.iterator();
+      // the first hasNext opens the file and reads the footer
+      boolean any = iterator.hasNext();
+      long opened = System.nanoTime();
+      run.files.time("open_footer", opened - openStart);
+      while (any) {
+        Record row = iterator.next();
         int pos = (int) (long) (Long) row.get(1, Long.class);
         if (pos >= values.length) {
           values = Arrays.copyOf(values, Math.max(pos + 1, values.length * 2));
         }
         values[pos] = ((Number) row.get(0)).longValue();
+        any = iterator.hasNext();
       }
+      run.files.time("key_column_read", System.nanoTime() - opened);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
@@ -396,13 +435,12 @@ public class EqualityDeleteResolver {
       List<KeySet> keySets,
       GenericFileWriterFactory writerFactory,
       OutputFileFactory fileFactory,
-      AtomicLong scannedRows,
-      AtomicLong deletedRows,
-      AtomicLong cachedFiles) {
-    long[] keys = keyColumn(table, dataFile, keySets.get(0).schema(), cachedFiles);
+      RunStats run) {
+    long[] keys = keyColumn(table, dataFile, keySets.get(0).schema(), run);
     PositionDeleteWriter<Record> writer = null;
     PositionDelete<Record> positionDelete = PositionDelete.create();
     long matched = 0;
+    long scanStart = System.nanoTime();
     try {
       for (int pos = 0; pos < keys.length; pos++) {
         for (KeySet set : keySets) {
@@ -417,17 +455,28 @@ public class EqualityDeleteResolver {
         }
       }
     } finally {
-      scannedRows.addAndGet(keys.length);
-      deletedRows.addAndGet(matched);
-      if (writer != null) {
-        try {
-          writer.close();
-        } catch (IOException e) {
-          throw new UncheckedIOException(e);
-        }
-      }
+      run.files.time("membership_scan", System.nanoTime() - scanStart);
+      run.files.value("file_rows", keys.length);
+      run.scannedRows.addAndGet(keys.length);
+      run.deletedRows.addAndGet(matched);
+      closeTimed(writer, run);
     }
     return writer == null ? null : writer.toDeleteFile();
+  }
+
+  /** Closes a position-delete writer: the object store upload of its file. */
+  private static void closeTimed(PositionDeleteWriter<Record> writer, RunStats run) {
+    if (writer == null) {
+      return;
+    }
+    long start = System.nanoTime();
+    try {
+      writer.close();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    } finally {
+      run.files.time("position_delete_close", System.nanoTime() - start);
+    }
   }
 
   private static DeleteFile resolveFile(
@@ -436,8 +485,8 @@ public class EqualityDeleteResolver {
       List<KeySet> keySets,
       GenericFileWriterFactory writerFactory,
       OutputFileFactory fileFactory,
-      AtomicLong scannedRows,
-      AtomicLong deletedRows) {
+      RunStats run) {
+    run.genericKeyFiles.incrementAndGet();
     Schema keys = keySets.get(0).schema();
     Schema projection = TypeUtil.join(keys, new Schema(MetadataColumns.ROW_POSITION));
     int posIndex = keys.columns().size();
@@ -445,8 +494,15 @@ public class EqualityDeleteResolver {
     PositionDelete<Record> positionDelete = PositionDelete.create();
     long scanned = 0;
     long matched = 0;
+    long openStart = System.nanoTime();
+    long opened = openStart;
     try (CloseableIterable<Record> rows = read(table, dataFile, projection)) {
-      for (Record row : rows) {
+      java.util.Iterator<Record> iterator = rows.iterator();
+      boolean any = iterator.hasNext();
+      opened = System.nanoTime();
+      run.files.time("open_footer", opened - openStart);
+      for (; any; any = iterator.hasNext()) {
+        Record row = iterator.next();
         scanned++;
         for (KeySet set : keySets) {
           if (set.contains(row)) {
@@ -463,15 +519,12 @@ public class EqualityDeleteResolver {
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     } finally {
-      scannedRows.addAndGet(scanned);
-      deletedRows.addAndGet(matched);
-      if (writer != null) {
-        try {
-          writer.close();
-        } catch (IOException e) {
-          throw new UncheckedIOException(e);
-        }
-      }
+      // generic keys: the read and the membership test interleave
+      run.files.time("generic_read_scan", System.nanoTime() - opened);
+      run.files.value("file_rows", scanned);
+      run.scannedRows.addAndGet(scanned);
+      run.deletedRows.addAndGet(matched);
+      closeTimed(writer, run);
     }
     return writer == null ? null : writer.toDeleteFile();
   }
@@ -614,10 +667,32 @@ public class EqualityDeleteResolver {
 
   /** LRU of data files' key columns by location, bounded by bytes; files never change. */
   static class KeyColumnCache {
+    // evicted locations remembered for the miss reason, bounded
+    private static final int EVICTED_MEMORY = 100_000;
+
     private final long maxBytes;
     private final java.util.LinkedHashMap<String, long[]> values =
         new java.util.LinkedHashMap<>(16, 0.75f, true);
+    private final Set<String> evicted =
+        Collections.newSetFromMap(
+            new java.util.LinkedHashMap<String, Boolean>() {
+              @Override
+              protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                return size() > EVICTED_MEMORY;
+              }
+            });
     private long usedBytes = 0;
+
+    /** Why a file's key column was not cached: disabled, over_budget, evicted or new. */
+    synchronized String missReason(String location, long recordCount) {
+      if (maxBytes == 0) {
+        return "disabled";
+      }
+      if (16L + 8L * recordCount > maxBytes / 4) {
+        return "over_budget";
+      }
+      return evicted.contains(location) ? "evicted" : "new";
+    }
 
     KeyColumnCache(long maxBytes) {
       this.maxBytes = maxBytes;
@@ -632,6 +707,7 @@ public class EqualityDeleteResolver {
       if (maxBytes == 0 || bytes > maxBytes / 4) {
         return;
       }
+      evicted.remove(location);
       long[] previous = values.put(location, keys);
       if (previous != null) {
         usedBytes -= 16L + 8L * previous.length;
@@ -639,14 +715,182 @@ public class EqualityDeleteResolver {
       usedBytes += bytes;
       java.util.Iterator<Map.Entry<String, long[]>> eldest = values.entrySet().iterator();
       while (usedBytes > maxBytes && eldest.hasNext()) {
-        usedBytes -= 16L + 8L * eldest.next().getValue().length;
+        Map.Entry<String, long[]> entry = eldest.next();
+        usedBytes -= 16L + 8L * entry.getValue().length;
+        evicted.add(entry.getKey());
         eldest.remove();
       }
     }
   }
 
+  /** One resolve's counters and per-target-file timings (Streamkap). */
+  private static final class RunStats {
+    private final LogEvery.Stats files;
+    private final AtomicLong scannedRows = new AtomicLong();
+    private final AtomicLong deletedRows = new AtomicLong();
+    private final AtomicLong skippedFiles = new AtomicLong();
+    private final AtomicLong cachedFiles = new AtomicLong();
+    private final AtomicLong genericKeyFiles = new AtomicLong();
+    private final AtomicLong boundsChecked = new AtomicLong();
+    private final AtomicLong boundsIneligibleGenericKey = new AtomicLong();
+    private final AtomicLong boundsIneligibleNoBounds = new AtomicLong();
+    private final AtomicLong loadBusyNanos = new AtomicLong();
+    private final AtomicLong scanBusyNanos = new AtomicLong();
+    private final Map<String, AtomicLong> cacheMisses = new ConcurrentHashMap<>();
+    private int deleteManifests;
+    private int loadThreads = 1;
+    private int scanThreads = 1;
+    private String keyPath = "none";
+
+    RunStats(String table, String ref) {
+      // one line per resolve, flushed at its end
+      this.files =
+          LogEvery.stats(
+                  LOG,
+                  "Resolver per-file stats for table " + table + " branch " + ref + ":",
+                  Long.MAX_VALUE)
+              .withTimers(
+                  "delete_file_load",
+                  "open_footer",
+                  "key_column_read",
+                  "membership_scan",
+                  "generic_read_scan",
+                  "position_delete_close");
+    }
+
+    void cacheMiss(String reason) {
+      cacheMisses.computeIfAbsent(reason, r -> new AtomicLong()).incrementAndGet();
+    }
+
+    Details details(long manifestMs, long loadWallNanos, long scanWallNanos) {
+      Map<String, Long> misses = Maps.newTreeMap();
+      cacheMisses.forEach((reason, count) -> misses.put(reason, count.get()));
+      return new Details(
+          keyPath,
+          misses,
+          genericKeyFiles.get(),
+          boundsChecked.get(),
+          boundsIneligibleGenericKey.get(),
+          boundsIneligibleNoBounds.get(),
+          deleteManifests,
+          manifestMs,
+          loadThreads,
+          parallelism(loadBusyNanos.get(), loadWallNanos),
+          scanThreads,
+          parallelism(scanBusyNanos.get(), scanWallNanos));
+    }
+
+    private static double parallelism(long busyNanos, long wallNanos) {
+      return wallNanos <= 0 ? 0 : busyNanos / (double) wallNanos;
+    }
+  }
+
+  /**
+   * Why a resolve cost what it did: the membership path, why key columns missed the cache, which
+   * targets the bounds check could skip, and the parallelism achieved (summed task time over wall
+   * time, at most the threads used).
+   */
+  public static class Details {
+    static final Details NONE = new Details("none", Map.of(), 0, 0, 0, 0, 0, 0, 1, 0, 1, 0);
+
+    private final String keyPath;
+    private final Map<String, Long> cacheMisses;
+    private final long genericKeyFiles;
+    private final long boundsChecked;
+    private final long boundsIneligibleGenericKey;
+    private final long boundsIneligibleNoBounds;
+    private final int deleteManifests;
+    private final long manifestMs;
+    private final int loadThreads;
+    private final double loadParallelism;
+    private final int scanThreads;
+    private final double scanParallelism;
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    Details(
+        String keyPath,
+        Map<String, Long> cacheMisses,
+        long genericKeyFiles,
+        long boundsChecked,
+        long boundsIneligibleGenericKey,
+        long boundsIneligibleNoBounds,
+        int deleteManifests,
+        long manifestMs,
+        int loadThreads,
+        double loadParallelism,
+        int scanThreads,
+        double scanParallelism) {
+      this.keyPath = keyPath;
+      this.cacheMisses = cacheMisses;
+      this.genericKeyFiles = genericKeyFiles;
+      this.boundsChecked = boundsChecked;
+      this.boundsIneligibleGenericKey = boundsIneligibleGenericKey;
+      this.boundsIneligibleNoBounds = boundsIneligibleNoBounds;
+      this.deleteManifests = deleteManifests;
+      this.manifestMs = manifestMs;
+      this.loadThreads = loadThreads;
+      this.loadParallelism = loadParallelism;
+      this.scanThreads = scanThreads;
+      this.scanParallelism = scanParallelism;
+    }
+
+    /** {@code long(<type>)} or {@code generic(<types>)}: the membership path the run took. */
+    public String keyPath() {
+      return keyPath;
+    }
+
+    /** Key-column cache misses by reason: disabled, over_budget, evicted, new. */
+    public Map<String, Long> cacheMisses() {
+      return cacheMisses;
+    }
+
+    /** Targets the bounds check could test (single integral key with column bounds). */
+    public long boundsChecked() {
+      return boundsChecked;
+    }
+
+    public long boundsIneligibleGenericKey() {
+      return boundsIneligibleGenericKey;
+    }
+
+    public long boundsIneligibleNoBounds() {
+      return boundsIneligibleNoBounds;
+    }
+
+    public int deleteManifests() {
+      return deleteManifests;
+    }
+
+    public int scanThreads() {
+      return scanThreads;
+    }
+
+    public double scanParallelism() {
+      return scanParallelism;
+    }
+
+    @Override
+    public String toString() {
+      return String.format(
+          Locale.ROOT,
+          "key_path=%s generic_key_files=%d cache_misses=%s bounds_checked=%d bounds_ineligible_generic_key=%d bounds_ineligible_no_bounds=%d delete_manifests=%d manifest_ms=%d load_threads=%d load_parallelism=%.2f scan_threads=%d scan_parallelism=%.2f",
+          keyPath,
+          genericKeyFiles,
+          cacheMisses,
+          boundsChecked,
+          boundsIneligibleGenericKey,
+          boundsIneligibleNoBounds,
+          deleteManifests,
+          manifestMs,
+          loadThreads,
+          loadParallelism,
+          scanThreads,
+          scanParallelism);
+    }
+  }
+
   public static class Result {
-    static final Result EMPTY = new Result(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    static final Result EMPTY = new Result(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Details.NONE);
 
     private final int equalityDeleteFiles;
     private final long deleteKeys;
@@ -660,6 +904,9 @@ public class EqualityDeleteResolver {
     private final long loadMs;
     private final long scanMs;
     private final long commitMs;
+    private final Details details;
+    // the per-file stats line logged with this result, null when no file was read
+    private String fileStats;
 
     Result(
         int equalityDeleteFiles,
@@ -673,7 +920,8 @@ public class EqualityDeleteResolver {
         long planMs,
         long loadMs,
         long scanMs,
-        long commitMs) {
+        long commitMs,
+        Details details) {
       this.equalityDeleteFiles = equalityDeleteFiles;
       this.deleteKeys = deleteKeys;
       this.targetDataFiles = targetDataFiles;
@@ -686,6 +934,16 @@ public class EqualityDeleteResolver {
       this.loadMs = loadMs;
       this.scanMs = scanMs;
       this.commitMs = commitMs;
+      this.details = details;
+    }
+
+    public Details details() {
+      return details;
+    }
+
+    /** The per-target-file stats line of this run, null when no file was read. */
+    public String fileStats() {
+      return fileStats;
     }
 
     public int equalityDeleteFiles() {
@@ -722,7 +980,7 @@ public class EqualityDeleteResolver {
     public String toString() {
       return String.format(
           Locale.ROOT,
-          "equality-delete files=%d keys=%d, target data files=%d (skipped by bounds %d, key column cached %d) scanned rows=%d deleted rows=%d, position-delete files=%d, plan %d ms load %d ms scan %d ms commit %d ms",
+          "equality-delete files=%d keys=%d, target data files=%d (skipped by bounds %d, key column cached %d) scanned rows=%d deleted rows=%d, position-delete files=%d, plan %d ms load %d ms scan %d ms commit %d ms, %s",
           equalityDeleteFiles,
           deleteKeys,
           targetDataFiles,
@@ -734,7 +992,8 @@ public class EqualityDeleteResolver {
           planMs,
           loadMs,
           scanMs,
-          commitMs);
+          commitMs,
+          details);
     }
   }
 }

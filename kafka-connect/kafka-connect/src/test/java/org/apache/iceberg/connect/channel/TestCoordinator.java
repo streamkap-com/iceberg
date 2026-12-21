@@ -60,6 +60,8 @@ import org.junit.jupiter.api.Test;
 
 public class TestCoordinator extends ChannelTestBase {
 
+  private Coordinator lastCoordinator;
+
   @Test
   public void testCommitAppend() {
     assertThat(table.snapshots()).isEmpty();
@@ -137,6 +139,25 @@ public class TestCoordinator extends ChannelTestBase {
     Snapshot sinkCommit = table.snapshot(ingest.parentId());
     assertThat(sinkCommit.summary()).containsEntry(COMMIT_ID_SNAPSHOT_PROP, commitId.toString());
     assertCommitComplete(2, commitId, ts);
+
+    // one phase-breakdown line for the cycle, with the resolver time in it
+    CommitPhases phases = lastCoordinator.lastCommitPhases();
+    assertThat(phases.commitId()).isEqualTo(commitId);
+    assertThat(phases.outcome()).isEqualTo(CommitPhases.OK);
+    assertThat(phases.startToAnsweredMs()).isGreaterThanOrEqualTo(0);
+    assertThat(phases.toString())
+        .startsWith("Commit " + commitId + " phases: outcome=ok partial=false total_ms=")
+        .contains(
+            "prev_end_to_start_ms=-1",
+            "answered_partitions=1/0",
+            "member_answer_ms={unknown=",
+            "tables=1",
+            "table_commit_ms=",
+            "resolve_ms=",
+            "fast_forward_ms=",
+            "commit_complete_ms=",
+            "compaction_ms=-1",
+            "expiry_ms=-1");
   }
 
   @Test
@@ -290,6 +311,7 @@ public class TestCoordinator extends ChannelTestBase {
     SinkTaskContext context = mock(SinkTaskContext.class);
     Coordinator coordinator =
         new Coordinator(catalog, config, ImmutableList.of(), clientFactory, context);
+    lastCoordinator = coordinator;
     coordinator.start();
 
     // init consumer after subscribe()

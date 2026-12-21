@@ -178,6 +178,40 @@ public class TestEqualityDeleteResolver {
   }
 
   @Test
+  public void testResultExplainsKeyPathCacheMissesBoundsAndParallelism() throws IOException {
+    Table table = newTable("details", PartitionSpec.unpartitioned());
+    upsert(table, null, rows(0, 100, "a"));
+    upsert(table, null, rows(100, 100, "b"));
+    upsert(table, null, ImmutableList.of(row(50, "a50-2"), row(5000, "c")));
+
+    EqualityDeleteResolver.Result first = new EqualityDeleteResolver(2).resolve(table, null);
+
+    EqualityDeleteResolver.Details details = first.details();
+    assertThat(details.keyPath()).isEqualTo("long(long)");
+    // both targets had key bounds; one held a deleted key and was read, its key column was new
+    assertThat(details.boundsChecked()).isEqualTo(2);
+    assertThat(details.boundsIneligibleGenericKey()).isZero();
+    assertThat(details.cacheMisses()).containsExactly(Map.entry("new", 1L));
+    assertThat(details.deleteManifests()).isGreaterThan(0);
+    assertThat(details.scanThreads()).isEqualTo(2);
+    assertThat(details.scanParallelism()).isGreaterThan(0);
+    assertThat(first.toString()).contains("key_path=long(long)", "bounds_checked=2");
+    assertThat(first.fileStats())
+        .contains(
+            "delete_file_load_calls=",
+            "open_footer_calls=1",
+            "key_column_read_calls=1",
+            "membership_scan_calls=1",
+            "file_rows_n=1",
+            "file_rows_max=100");
+
+    upsert(table, null, ImmutableList.of(row(10, "a10-2")));
+    EqualityDeleteResolver.Result uncached = new EqualityDeleteResolver(1, 0).resolve(table, null);
+    assertThat(uncached.details().cacheMisses()).containsEntry("disabled", 1L);
+    assertThat(uncached.details().scanThreads()).isEqualTo(1);
+  }
+
+  @Test
   public void testNothingToResolve() throws IOException {
     Table table = newTable("empty", PartitionSpec.unpartitioned());
     assertThat(new EqualityDeleteResolver(1).resolve(table, null).equalityDeleteFiles()).isZero();

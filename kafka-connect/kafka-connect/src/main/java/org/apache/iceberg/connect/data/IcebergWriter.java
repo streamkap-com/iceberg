@@ -46,6 +46,7 @@ class IcebergWriter implements RecordWriter {
   private final IcebergSinkConfig config;
   private final List<String> keyFieldNames;
   private final List<IcebergWriterResult> writerResults;
+  private final TaskStats stats;
 
   private RecordConverter recordConverter;
   private TaskWriter<Record> writer;
@@ -55,6 +56,16 @@ class IcebergWriter implements RecordWriter {
       TableReference tableReference,
       IcebergSinkConfig config,
       List<String> keyFieldNames) {
+    this(table, tableReference, config, keyFieldNames, TaskStats.DISABLED);
+  }
+
+  IcebergWriter(
+      Table table,
+      TableReference tableReference,
+      IcebergSinkConfig config,
+      List<String> keyFieldNames,
+      TaskStats stats) {
+    this.stats = stats;
     this.table = table;
     this.tableReference = tableReference;
     this.config = config;
@@ -64,7 +75,8 @@ class IcebergWriter implements RecordWriter {
   }
 
   private void initNewWriter() {
-    this.writer = RecordUtils.createTableWriter(table, tableReference, config, keyFieldNames);
+    this.writer =
+        RecordUtils.createTableWriter(table, tableReference, config, keyFieldNames, stats);
     this.recordConverter = new RecordConverter(table, config);
   }
 
@@ -72,8 +84,13 @@ class IcebergWriter implements RecordWriter {
   public void write(SinkRecord record) {
     try {
       // ignore tombstones...
-      if (record.value() != null) {
+      if (record.value() == null) {
+        stats.tombstone();
+      } else {
+        boolean timed = stats.isEnabled();
+        long start = timed ? System.nanoTime() : 0;
         Record row = convertToRow(record);
+        long converted = timed ? System.nanoTime() : 0;
 
         String cdcField = config.tablesCdcField();
         if (cdcField != null) {
@@ -84,6 +101,9 @@ class IcebergWriter implements RecordWriter {
         }
 
         writer.write(row);
+        if (timed) {
+          stats.record(converted - start, System.nanoTime() - converted);
+        }
       }
     } catch (Exception e) {
       throw new DataException(
@@ -153,7 +173,9 @@ class IcebergWriter implements RecordWriter {
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
-    logClose(reason, writeResult, (System.nanoTime() - start) / 1_000_000);
+    long closeNanos = System.nanoTime() - start;
+    stats.close().time(TaskStats.TABLE_WRITER_CLOSE, closeNanos);
+    logClose(reason, writeResult, closeNanos / 1_000_000);
 
     writerResults.add(
         new IcebergWriterResult(
@@ -190,6 +212,12 @@ class IcebergWriter implements RecordWriter {
         delta == null ? null : delta.closedPartitions(),
         delta == null ? null : delta.closeThreadsUsed(),
         delta == null ? null : delta.operationCounts());
+  }
+
+  @Override
+  public int openPartitions() {
+    BaseDeltaTaskWriter delta = deltaWriter();
+    return delta == null ? 1 : delta.openPartitions();
   }
 
   private BaseDeltaTaskWriter deltaWriter() {

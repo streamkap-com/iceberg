@@ -24,6 +24,7 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.BaseTaskWriter;
@@ -32,6 +33,7 @@ import org.apache.iceberg.io.FileWriterFactory;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.types.Types;
 
 abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
 
@@ -40,6 +42,8 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
   private final boolean upsertMode;
   private final boolean hardDeleteEnabled;
   private final String hardDeleteField;
+  // deletes write only the equality (key) columns; the writer factory's delete schema matches
+  private final boolean keyOnlyDeletes;
   // per-writer operation counts for the close log; a writer lives one commit cycle
   private long inserts;
   private long updates;
@@ -56,13 +60,15 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
       Set<Integer> identifierFieldIds,
       boolean upsertMode,
       boolean hardDeleteEnabled,
-      String hardDeleteField) {
+      String hardDeleteField,
+      boolean keyOnlyDeletes) {
     super(spec, format, writerFactory, fileFactory, io, targetFileSize);
     this.schema = schema;
     this.deleteSchema = TypeUtil.select(schema, Sets.newHashSet(identifierFieldIds));
     this.upsertMode = upsertMode;
     this.hardDeleteEnabled = hardDeleteEnabled;
     this.hardDeleteField = hardDeleteField;
+    this.keyOnlyDeletes = keyOnlyDeletes;
   }
 
   protected abstract RowDataDeltaWriter route(Record row);
@@ -105,21 +111,51 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
         break;
       case UPDATE:
         updates++;
-        writer.delete(row);
+        delete(writer, row);
         writer.write(row);
         break;
       case DELETE:
         deletes++;
-        writer.delete(row);
+        delete(writer, row);
         break;
       default:
         throw new UnsupportedOperationException("Unknown operation: " + op);
     }
   }
 
+  /**
+   * Full row, or with key-only deletes the row's key projection: both turn a key this writer
+   * inserted earlier into a position delete, otherwise write an equality delete.
+   */
+  private void delete(RowDataDeltaWriter writer, Record row) throws IOException {
+    if (keyOnlyDeletes) {
+      writer.deleteKey(projectKey(row, deleteSchema.asStruct()));
+    } else {
+      writer.delete(row);
+    }
+  }
+
+  /** The values of the key fields of {@code row}, as a record of the key (delete) schema. */
+  private static Record projectKey(Record row, Types.StructType keyType) {
+    GenericRecord key = GenericRecord.create(keyType);
+    for (Types.NestedField field : keyType.fields()) {
+      Object value = row.getField(field.name());
+      if (value instanceof Record && field.type().isStructType()) {
+        value = projectKey((Record) value, field.type().asStructType());
+      }
+      key.setField(field.name(), value);
+    }
+    return key;
+  }
+
   /** "inserts/updates/deletes" written so far: updates are delete + write (upsert). */
   String operationCounts() {
     return inserts + "/" + updates + "/" + deletes;
+  }
+
+  /** Partition writers open now. */
+  int openPartitions() {
+    return 1;
   }
 
   /** Partition writers the last close closed. */
@@ -147,10 +183,12 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
 
   protected class RowDataDeltaWriter extends BaseEqualityDeltaWriter {
     private final InternalRecordWrapper wrapper;
+    private final InternalRecordWrapper keyWrapper;
 
     RowDataDeltaWriter(StructLike partition) {
       super(partition, schema, deleteSchema);
       this.wrapper = new InternalRecordWrapper(schema.asStruct());
+      this.keyWrapper = new InternalRecordWrapper(deleteSchema.asStruct());
     }
 
     @Override
@@ -160,7 +198,8 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
 
     @Override
     protected StructLike asStructLikeKey(Record key) {
-      return wrapper.wrap(key);
+      // a key record has the delete schema's fields, so it converts with the key struct's types
+      return keyWrapper.wrap(key);
     }
   }
 }

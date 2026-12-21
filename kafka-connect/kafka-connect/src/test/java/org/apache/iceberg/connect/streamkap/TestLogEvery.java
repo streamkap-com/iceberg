@@ -23,6 +23,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
@@ -177,6 +181,99 @@ public class TestLogEvery {
             () -> new LogEvery(log, Level.TRACE, Level.INFO, Duration.ofSeconds(1), 0, 1))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("burst and stride must be >= 1");
+  }
+
+  @Test
+  public void statsLineCarriesPercentilesCountersAndGauges() {
+    CapturingLogger log = new CapturingLogger(Level.INFO);
+    AtomicLong clock = new AtomicLong(0);
+    LogEvery.Stats stats =
+        LogEvery.stats(log, "write stats:", 10_000, clock::get)
+            .withTimers("put", "idle")
+            .withCounters("records");
+    // 1..100 ms: p75 = 75 ms, p99 = 99 ms, avg 50.5 ms
+    for (int ms = 1; ms <= 100; ms++) {
+      stats.time("put", ms * 1_000_000L);
+    }
+    stats.count("records", 500);
+    stats.gauge("open_partitions", 7);
+    stats.value("file_rows", 10);
+    stats.value("file_rows", 30);
+    assertThat(log.lines).isEmpty();
+
+    clock.set(10_000);
+    stats.count("records", 0);
+
+    assertThat(log.lines)
+        .containsExactly(
+            "INFO write stats: window_ms=10000 put_calls=100 put_per_s=10.0 put_avg_ms=50.500"
+                + " put_p75_ms=75.000 put_p99_ms=99.000 put_max_ms=100.000 put_busy_pct=50.5"
+                + " idle_calls=0 idle_per_s=0.0 file_rows_n=2 file_rows_avg=20.0 file_rows_p75=30"
+                + " file_rows_p99=30 file_rows_max=30 records=500 open_partitions=7");
+  }
+
+  @Test
+  public void statsWindowResetsAtEachLineAndIdleWindowsStaySilent() {
+    CapturingLogger log = new CapturingLogger(Level.INFO);
+    AtomicLong clock = new AtomicLong(0);
+    LogEvery.Stats stats = LogEvery.stats(log, "s:", 1_000, clock::get).withCounters("n");
+
+    stats.count("n", 3);
+    clock.set(1_000);
+    stats.count("n", 1); // closes the window: 4 since the window opened
+    clock.set(50_000); // idle: nothing logged
+    stats.count("n", 2); // opens a fresh window at 50000
+    clock.set(50_400);
+    assertThat(stats.flush()).isEqualTo("s: window_ms=400 n=2");
+    assertThat(stats.flush()).isNull();
+
+    assertThat(log.lines)
+        .containsExactly("INFO s: window_ms=1000 n=4", "INFO s: window_ms=400 n=2");
+  }
+
+  @Test
+  public void statsCountEveryCallUnderConcurrentTime() throws Exception {
+    CapturingLogger log = new CapturingLogger(Level.INFO);
+    LogEvery.Stats stats = LogEvery.stats(log, "s:", Long.MAX_VALUE, () -> 0L).withTimers("t");
+    int threads = 8;
+    int perThread = 20_000;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    CountDownLatch go = new CountDownLatch(1);
+    try {
+      for (int i = 0; i < threads; i++) {
+        pool.submit(
+            () -> {
+              go.await();
+              for (int n = 1; n <= perThread; n++) {
+                stats.time("t", n % 2 == 0 ? 2_000_000L : 1_000_000L);
+              }
+              return null;
+            });
+      }
+      go.countDown();
+      pool.shutdown();
+      assertThat(pool.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      pool.shutdownNow();
+    }
+
+    String line = stats.flush();
+    assertThat(line)
+        .contains("t_calls=" + (threads * perThread))
+        .contains("t_avg_ms=1.500")
+        .contains("t_p99_ms=2.000")
+        .contains("t_max_ms=2.000");
+  }
+
+  @Test
+  public void disabledStatsDropEverything() {
+    CapturingLogger log = new CapturingLogger(Level.INFO);
+    LogEvery.Stats stats = LogEvery.stats(log, "s:", 0, () -> 0L).withTimers("t");
+    stats.time("t", 1);
+    stats.count("c", 1);
+    assertThat(stats.isEnabled()).isFalse();
+    assertThat(stats.flush()).isNull();
+    assertThat(log.lines).isEmpty();
   }
 
   private static class CapturingLogger extends LegacyAbstractLogger {

@@ -60,9 +60,16 @@ class IcebergWriterFactory {
   // tables whose layout this task already logged; a replaced table has a new UUID and logs again
   private final Set<UUID> loggedTables = Sets.newConcurrentHashSet();
 
+  private final TaskStats stats;
+
   IcebergWriterFactory(Catalog catalog, IcebergSinkConfig config) {
+    this(catalog, config, TaskStats.DISABLED);
+  }
+
+  IcebergWriterFactory(Catalog catalog, IcebergSinkConfig config, TaskStats stats) {
     this.catalog = catalog;
     this.config = config;
+    this.stats = stats;
   }
 
   RecordWriter createWriter(String tableName, SinkRecord sample, boolean ignoreMissingTable) {
@@ -92,7 +99,7 @@ class IcebergWriterFactory {
     TableReference tableReference = TableReference.of(catalog.name(), identifier, tableUuid);
 
     List<String> keyFieldNames = extractKeyFieldsFromRecord(sample);
-    return new IcebergWriter(table, tableReference, config, keyFieldNames);
+    return new IcebergWriter(table, tableReference, config, keyFieldNames, stats);
   }
 
   @VisibleForTesting

@@ -20,7 +20,10 @@ package org.apache.iceberg.connect.streamkap;
 
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.event.Level;
@@ -227,5 +230,288 @@ public final class LogEvery {
 
   private static String rate(double perSecond) {
     return String.format(Locale.ROOT, "%.1f", perSecond);
+  }
+
+  /**
+   * A throttled stats line for a hot path: see {@link Stats}. {@code intervalMs <= 0} returns the
+   * inert instance, which drops every record and never logs.
+   */
+  public static Stats stats(Logger logger, String prefix, long intervalMs) {
+    return stats(logger, prefix, intervalMs, System::currentTimeMillis);
+  }
+
+  static Stats stats(Logger logger, String prefix, long intervalMs, LongSupplier millisClock) {
+    return intervalMs <= 0 ? Stats.DISABLED : new Stats(logger, prefix, intervalMs, millisClock);
+  }
+
+  /**
+   * Streamkap (ported from the Debezium fork's STR-5222 LogEvery): callers record durations ({@link
+   * #time}), counts ({@link #count}) and gauges ({@link #gauge}) on every call; at most once per
+   * interval, the record that closes the window logs ONE INFO line with what accumulated since the
+   * previous line, then resets. {@link #flush()} logs the window now: a per-cycle line is a Stats
+   * with a long interval flushed once per cycle.
+   *
+   * <p>Per timer the line carries {@code <name>_calls}, {@code _per_s}, {@code _avg_ms}, {@code
+   * _p75_ms}, {@code _p99_ms}, {@code _max_ms} and {@code _busy_pct} (summed duration over the
+   * window, above 100 when several threads record into one timer); per counter and gauge {@code
+   * <name>=n}. Percentiles come from a uniform reservoir of {@link #RESERVOIR_SIZE} samples per
+   * window; calls, sum and max are exact.
+   *
+   * <p>Silent while nothing is recorded: an idle window logs nothing, and the next record starts a
+   * fresh window. No background thread, so the last partial window is logged only by {@link
+   * #flush()} or by the next record after the interval. Thread-safe; a record costs one monitor and
+   * an array store.
+   */
+  public static final class Stats {
+    static final int RESERVOIR_SIZE = 1024;
+    static final Stats DISABLED = new Stats(null, null, 0, () -> 0L);
+
+    private final Logger logger;
+    private final String prefix;
+    private final long intervalMs;
+    private final LongSupplier clock;
+    private final Map<String, Timer> timers = new LinkedHashMap<>();
+    private final Map<String, long[]> counters = new LinkedHashMap<>();
+    private final Map<String, long[]> gauges = new LinkedHashMap<>();
+    private long windowStartMs;
+    private boolean empty = true;
+
+    private Stats(Logger logger, String prefix, long intervalMs, LongSupplier clock) {
+      this.logger = logger;
+      this.prefix = prefix;
+      this.intervalMs = intervalMs;
+      this.clock = clock;
+    }
+
+    /** The inert instance: records are dropped and nothing is ever logged. */
+    public static Stats disabled() {
+      return DISABLED;
+    }
+
+    public boolean isEnabled() {
+      return this != DISABLED;
+    }
+
+    /** Declares timers up front so every line carries them, in this order, even when idle. */
+    public synchronized Stats withTimers(String... names) {
+      if (isEnabled()) {
+        for (String name : names) {
+          timers.computeIfAbsent(name, n -> new Timer(true));
+        }
+      }
+      return this;
+    }
+
+    /** Declares counters up front so every line carries them, in this order, even when zero. */
+    public synchronized Stats withCounters(String... names) {
+      if (isEnabled()) {
+        for (String name : names) {
+          counters.computeIfAbsent(name, n -> new long[1]);
+        }
+      }
+      return this;
+    }
+
+    /** Records one call of {@code name} that took {@code nanos}. */
+    public void time(String name, long nanos) {
+      if (!isEnabled()) {
+        return;
+      }
+      String line;
+      synchronized (this) {
+        long now = startIfEmpty();
+        timers.computeIfAbsent(name, n -> new Timer(true)).record(nanos);
+        line = closeWindowIfDue(now);
+      }
+      log(line);
+    }
+
+    /**
+     * Records one sample of a unitless distribution (rows per file, batch size): the line carries
+     * {@code <name>_n}, {@code _avg}, {@code _p75}, {@code _p99} and {@code _max}.
+     */
+    public void value(String name, long value) {
+      if (!isEnabled()) {
+        return;
+      }
+      String line;
+      synchronized (this) {
+        long now = startIfEmpty();
+        timers.computeIfAbsent(name, n -> new Timer(false)).record(value);
+        line = closeWindowIfDue(now);
+      }
+      log(line);
+    }
+
+    /** Adds {@code delta} to counter {@code name}. */
+    public void count(String name, long delta) {
+      if (!isEnabled()) {
+        return;
+      }
+      String line;
+      synchronized (this) {
+        long now = startIfEmpty();
+        counters.computeIfAbsent(name, n -> new long[1])[0] += delta;
+        line = closeWindowIfDue(now);
+      }
+      log(line);
+    }
+
+    /** Sets gauge {@code name}: the line carries the last value set, which survives the reset. */
+    public void gauge(String name, long value) {
+      if (!isEnabled()) {
+        return;
+      }
+      String line;
+      synchronized (this) {
+        long now = startIfEmpty();
+        gauges.computeIfAbsent(name, n -> new long[1])[0] = value;
+        line = closeWindowIfDue(now);
+      }
+      log(line);
+    }
+
+    /**
+     * Logs the current window now if it recorded anything, e.g. once per commit cycle or when the
+     * task stops.
+     *
+     * @return the line logged, or null when nothing was recorded or the instance is inert
+     */
+    public String flush() {
+      if (!isEnabled()) {
+        return null;
+      }
+      String line;
+      synchronized (this) {
+        line = empty ? null : closeWindow(clock.getAsLong());
+      }
+      log(line);
+      return line;
+    }
+
+    private long startIfEmpty() {
+      long now = clock.getAsLong();
+      if (empty) {
+        windowStartMs = now;
+        empty = false;
+      }
+      return now;
+    }
+
+    private String closeWindowIfDue(long now) {
+      return now - windowStartMs >= intervalMs ? closeWindow(now) : null;
+    }
+
+    private String closeWindow(long now) {
+      long windowMs = Math.max(1, now - windowStartMs);
+      StringBuilder sb = new StringBuilder(prefix).append(" window_ms=").append(windowMs);
+      for (Map.Entry<String, Timer> entry : timers.entrySet()) {
+        entry.getValue().appendTo(sb, entry.getKey(), windowMs);
+        entry.getValue().reset();
+      }
+      for (Map.Entry<String, long[]> entry : counters.entrySet()) {
+        sb.append(' ').append(entry.getKey()).append('=').append(entry.getValue()[0]);
+        entry.getValue()[0] = 0;
+      }
+      for (Map.Entry<String, long[]> entry : gauges.entrySet()) {
+        sb.append(' ').append(entry.getKey()).append('=').append(entry.getValue()[0]);
+      }
+      empty = true;
+      return sb.toString();
+    }
+
+    @SuppressWarnings("Slf4jConstantLogMessage") // a built line, never a format with arguments
+    private void log(String line) {
+      if (line != null) {
+        logger.info("{}", line);
+      }
+    }
+
+    private static final class Timer {
+      private final long[] reservoir = new long[RESERVOIR_SIZE];
+      // false: a unitless value distribution, not durations
+      private final boolean durations;
+      private long calls;
+      private long sumNanos;
+      private long maxNanos;
+
+      Timer(boolean durations) {
+        this.durations = durations;
+      }
+
+      void record(long nanos) {
+        calls++;
+        sumNanos += nanos;
+        maxNanos = Math.max(maxNanos, nanos);
+        if (calls <= RESERVOIR_SIZE) {
+          reservoir[(int) (calls - 1)] = nanos;
+        } else {
+          long slot = ThreadLocalRandom.current().nextLong(calls);
+          if (slot < RESERVOIR_SIZE) {
+            reservoir[(int) slot] = nanos;
+          }
+        }
+      }
+
+      void appendTo(StringBuilder sb, String name, long windowMs) {
+        if (!durations) {
+          appendValuesTo(sb, name);
+          return;
+        }
+        sb.append(' ').append(name).append("_calls=").append(calls);
+        sb.append(' ').append(name).append("_per_s=").append(format(calls * 1000.0 / windowMs));
+        if (calls == 0) {
+          return;
+        }
+        long[] samples = Arrays.copyOf(reservoir, (int) Math.min(calls, RESERVOIR_SIZE));
+        Arrays.sort(samples);
+        sb.append(' ').append(name).append("_avg_ms=").append(ms(sumNanos / (double) calls));
+        sb.append(' ')
+            .append(name)
+            .append("_p75_ms=")
+            .append(ms((double) percentile(samples, 0.75)));
+        sb.append(' ')
+            .append(name)
+            .append("_p99_ms=")
+            .append(ms((double) percentile(samples, 0.99)));
+        sb.append(' ').append(name).append("_max_ms=").append(ms((double) maxNanos));
+        sb.append(' ')
+            .append(name)
+            .append("_busy_pct=")
+            .append(format(sumNanos / 10_000.0 / windowMs));
+      }
+
+      private void appendValuesTo(StringBuilder sb, String name) {
+        sb.append(' ').append(name).append("_n=").append(calls);
+        if (calls == 0) {
+          return;
+        }
+        long[] samples = Arrays.copyOf(reservoir, (int) Math.min(calls, RESERVOIR_SIZE));
+        Arrays.sort(samples);
+        sb.append(' ').append(name).append("_avg=").append(format(sumNanos / (double) calls));
+        sb.append(' ').append(name).append("_p75=").append(percentile(samples, 0.75));
+        sb.append(' ').append(name).append("_p99=").append(percentile(samples, 0.99));
+        sb.append(' ').append(name).append("_max=").append(maxNanos);
+      }
+
+      void reset() {
+        calls = 0;
+        sumNanos = 0;
+        maxNanos = 0;
+      }
+
+      private static long percentile(long[] sorted, double quantile) {
+        int index = (int) Math.ceil(quantile * sorted.length) - 1;
+        return sorted[Math.max(0, Math.min(sorted.length - 1, index))];
+      }
+
+      private static String ms(double nanos) {
+        return String.format(Locale.ROOT, "%.3f", nanos / 1_000_000.0);
+      }
+
+      private static String format(double value) {
+        return String.format(Locale.ROOT, "%.1f", value);
+      }
+    }
   }
 }

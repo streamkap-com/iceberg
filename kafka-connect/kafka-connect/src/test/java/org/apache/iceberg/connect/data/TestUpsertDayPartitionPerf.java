@@ -96,6 +96,8 @@ public class TestUpsertDayPartitionPerf {
   private static final int JSON_BYTES = envInt("PERF_JSON_BYTES", 600);
   private static final int STRING_COLS = envInt("PERF_STRING_COLS", 50);
   private static final boolean COMPACT = envInt("PERF_COMPACT", 1) == 1;
+  // iceberg.tables.upsert-key-only-deletes: 1 writes key-only equality deletes
+  private static final boolean KEY_ONLY_DELETES = envInt("PERF_KEY_ONLY_DELETES", 0) == 1;
   private static final boolean JFR = envInt("PERF_JFR", 1) == 1;
   private static final boolean VERIFY = envInt("PERF_VERIFY", 1) == 1;
   private static final int MIN_ROWS_PER_SEC = envInt("PERF_MIN_ROWS_PER_SEC", 0);
@@ -118,7 +120,7 @@ public class TestUpsertDayPartitionPerf {
         String.format(
             "params page-size="
                 + System.getenv("PERF_PAGE_SIZE")
-                + " partitions=%d rows/commit=%d commits=%d batch=%d close-latency=%dms close-threads=%d update=%d%% json=%dB string-cols=%d max-heap=%dMB cpus=%d",
+                + " partitions=%d rows/commit=%d commits=%d batch=%d close-latency=%dms close-threads=%d update=%d%% json=%dB string-cols=%d key-only-deletes=%b max-heap=%dMB cpus=%d",
             PARTITIONS,
             ROWS_PER_COMMIT,
             COMMITS,
@@ -128,6 +130,7 @@ public class TestUpsertDayPartitionPerf {
             UPDATE_PCT,
             JSON_BYTES,
             STRING_COLS,
+            KEY_ONLY_DELETES,
             Runtime.getRuntime().maxMemory() >> 20,
             Runtime.getRuntime().availableProcessors()));
 
@@ -380,6 +383,7 @@ public class TestUpsertDayPartitionPerf {
     props.put("iceberg.tables.default-id-columns", "id");
     props.put("iceberg.tables.auto-create-enabled", "false");
     props.put("iceberg.tables.writer-close-threads", String.valueOf(CLOSE_THREADS));
+    props.put("iceberg.tables.upsert-key-only-deletes", String.valueOf(KEY_ONLY_DELETES));
     return props;
   }
 

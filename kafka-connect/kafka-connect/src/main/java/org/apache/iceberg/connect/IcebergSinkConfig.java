@@ -94,6 +94,10 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final String TABLES_WRITER_CLOSE_THREADS_PROP =
       "iceberg.tables.writer-close-threads";
   private static final int TABLES_WRITER_CLOSE_THREADS_DEFAULT = 1;
+  private static final String TABLES_UPSERT_KEY_ONLY_DELETES_PROP =
+      "iceberg.tables.upsert-key-only-deletes";
+  private static final String STATS_LOG_INTERVAL_MS_PROP = "iceberg.stats.log.interval-ms";
+  private static final long STATS_LOG_INTERVAL_MS_DEFAULT = 60_000L;
   private static final String CONTROL_TOPIC_PROP = "iceberg.control.topic";
   private static final String CONTROL_GROUP_ID_PREFIX_PROP = "iceberg.control.group-id-prefix";
   private static final String COMMIT_INTERVAL_MS_PROP = "iceberg.control.commit.interval-ms";
@@ -283,6 +287,22 @@ public class IcebergSinkConfig extends AbstractConfig {
         "Threads used to close the per-partition writers of a partitioned upsert/CDC table, "
             + "default is 1 (serial). Each close is a final object store upload, so a value above 1 "
             + "shortens commits and task stops for tables that write to many partitions");
+    configDef.define(
+        TABLES_UPSERT_KEY_ONLY_DELETES_PROP,
+        ConfigDef.Type.BOOLEAN,
+        false,
+        Importance.LOW,
+        "Set to true to write the equality deletes of upsert/CDC updates and deletes with only "
+            + "the id (equality) columns, false (default) to write the full row. Readers apply "
+            + "both the same way; key-only delete files are smaller and cheaper to write");
+    configDef.define(
+        STATS_LOG_INTERVAL_MS_PROP,
+        ConfigDef.Type.LONG,
+        STATS_LOG_INTERVAL_MS_DEFAULT,
+        ConfigDef.Range.atLeast(0),
+        Importance.LOW,
+        "Interval of the throttled INFO stats lines (task write path, file closes, control "
+            + "topic), default 60000; 0 turns them off. Per-commit summary lines are not throttled");
     configDef.define(
         CATALOG_NAME_PROP,
         ConfigDef.Type.STRING,
@@ -710,6 +730,14 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public int writerCloseThreads() {
     return getInt(TABLES_WRITER_CLOSE_THREADS_PROP);
+  }
+
+  public long statsLogIntervalMs() {
+    return getLong(STATS_LOG_INTERVAL_MS_PROP);
+  }
+
+  public boolean upsertKeyOnlyDeletes() {
+    return getBoolean(TABLES_UPSERT_KEY_ONLY_DELETES_PROP);
   }
 
   public boolean compactionEnabled() {
