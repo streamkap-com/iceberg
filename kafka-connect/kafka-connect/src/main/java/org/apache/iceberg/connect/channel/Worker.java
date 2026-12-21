@@ -194,8 +194,13 @@ class Worker extends Channel {
 
   @Override
   void stop() {
+    stop("stop");
+  }
+
+  /** Stops the channel and closes the writers; {@code reason} (revoke or stop) is logged. */
+  void stop(String reason) {
     super.stop();
-    sinkWriter.close();
+    sinkWriter.close(reason);
   }
 
   void save(Collection<SinkRecord> sinkRecords) {

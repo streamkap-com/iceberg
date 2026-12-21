@@ -27,6 +27,7 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.connect.Committer;
 import org.apache.iceberg.connect.IcebergSinkConfig;
 import org.apache.iceberg.connect.data.SinkWriter;
+import org.apache.iceberg.connect.streamkap.JvmStats;
 import org.apache.iceberg.connect.streamkap.LogEvery;
 import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTesting;
 import org.apache.kafka.clients.admin.Admin;
@@ -53,6 +54,9 @@ public class CommitterImpl implements Committer {
   private KafkaClientFactory clientFactory;
   private Collection<MemberDescription> membersWhenWorkerIsCoordinator;
   private final AtomicBoolean isInitialized = new AtomicBoolean(false);
+  // Streamkap: the idle line, task thread only
+  private long lastRecordsMs = System.currentTimeMillis();
+  private long lastIdleLineMs;
 
   private void initialize(
       Catalog icebergCatalog,
@@ -178,7 +182,7 @@ public class CommitterImpl implements Committer {
     // Always try to stop the worker to avoid duplicates.
     boolean hadWorker = worker != null;
     long stopStart = System.nanoTime();
-    stopWorker();
+    stopWorker(closedPartitions.isEmpty() ? "stop" : "revoke");
     if (hadWorker) {
       // stopping closes every open file (uploads it) and drops it uncommitted; the cycle replays
       LOG.info(
@@ -222,16 +226,45 @@ public class CommitterImpl implements Committer {
   @Override
   public void save(Collection<SinkRecord> sinkRecords) {
     if (sinkRecords != null && !sinkRecords.isEmpty()) {
+      lastRecordsMs = System.currentTimeMillis();
       startWorker();
       worker.save(sinkRecords);
-    } else if (worker == null && NO_WORKER_LOG.ready()) {
-      NO_WORKER_LOG.log(
-          "idle-task-commit-stall: task {}-{} has had no records since its partitions were assigned, so it has no worker and cannot answer START_COMMIT; each commit waits commit.timeout-ms {} and then commits partially",
-          config == null ? null : config.connectorName(),
-          config == null ? null : config.taskId(),
-          config == null ? null : config.commitTimeoutMs());
+    } else {
+      logIdle();
+      if (worker == null && NO_WORKER_LOG.ready()) {
+        NO_WORKER_LOG.log(
+            "idle-task-commit-stall: task {}-{} has had no records since its partitions were assigned, so it has no worker and cannot answer START_COMMIT; each commit waits commit.timeout-ms {} and then commits partially",
+            config == null ? null : config.connectorName(),
+            config == null ? null : config.taskId(),
+            config == null ? null : config.commitTimeoutMs());
+      }
     }
     processControlEvents();
+  }
+
+  /**
+   * Streamkap: a task without records writes no stats line; at most one {@code Task idle:} line per
+   * stats interval says it is alive and idle.
+   */
+  private void logIdle() {
+    long intervalMs = config == null ? 0 : config.statsLogIntervalMs();
+    if (intervalMs <= 0) {
+      return;
+    }
+    long now = System.currentTimeMillis();
+    if (now - lastRecordsMs < intervalMs || now - lastIdleLineMs < intervalMs) {
+      return;
+    }
+    lastIdleLineMs = now;
+    LOG.info(
+        "Task idle: task={}-{} idle_ms={} worker={} coordinator={} heap_used_mb={} heap_max_mb={}",
+        config.connectorName(),
+        config.taskId(),
+        now - lastRecordsMs,
+        worker != null,
+        coordinatorThread != null,
+        JvmStats.heapUsedMb(),
+        JvmStats.heapMaxMb());
   }
 
   private void processControlEvents() {
@@ -268,9 +301,9 @@ public class CommitterImpl implements Committer {
     }
   }
 
-  private void stopWorker() {
+  private void stopWorker(String reason) {
     if (worker != null) {
-      worker.stop();
+      worker.stop(reason);
       worker = null;
     }
   }

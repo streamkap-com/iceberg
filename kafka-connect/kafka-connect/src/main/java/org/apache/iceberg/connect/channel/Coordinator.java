@@ -26,16 +26,19 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -63,6 +66,9 @@ import org.apache.iceberg.connect.events.Event;
 import org.apache.iceberg.connect.events.StartCommit;
 import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.connect.events.TopicPartitionOffset;
+import org.apache.iceberg.connect.streamkap.JvmStats;
+import org.apache.iceberg.connect.streamkap.LogEvery;
+import org.apache.iceberg.connect.streamkap.ProgressTicker;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Streams;
@@ -99,14 +105,26 @@ class Coordinator extends Channel {
   private final String resolverBranch;
   // null: expiry runs inline in compact(), on the coordinator thread
   private final ExecutorService expireExec;
-  private Future<?> expiry;
+  private volatile Future<?> expiry;
   private int commitsSinceCompaction;
   private volatile boolean terminated;
   // Streamkap: phase breakdown of the commit in progress, one INFO line when it ends
   private final Map<TopicPartition, String> partitionMembers;
   private CommitPhases phases;
   private CommitPhases lastPhases;
-  private long lastCommitEndNanos = -1;
+  private volatile long lastCommitEndNanos = -1;
+  // Streamkap: the heartbeat line, logged every stats interval by its ticker thread, even idle;
+  // the fields below are its live view of the coordinator, written by the coordinator thread and
+  // the committer pool
+  private final LogEvery.Stats heartbeatWindow;
+  private final JvmStats jvm = new JvmStats();
+  private volatile ProgressTicker heartbeat;
+  private volatile String phase = "idle";
+  private volatile long phaseStartNanos = System.nanoTime();
+  private volatile int bufferedDataWritten;
+  private final Set<TopicPartition> answeredPartitions = ConcurrentHashMap.newKeySet();
+  // table of the current commit (or compaction run) -> its stage and since when
+  private final Map<String, TableStage> tableStages = new ConcurrentHashMap<>();
 
   Coordinator(
       Catalog catalog,
@@ -148,26 +166,32 @@ class Coordinator extends Channel {
     if (config.compactionEnabled()) {
       this.compactor =
           new TableCompactor(
-              config.compactionTargetFileSizeBytes(),
-              config.compactionMinSmallFiles(),
-              config.compactionMaxFilesPerRun(),
-              config.compactionExpireSnapshots(),
-              config.compactionRetainLast(),
-              config.compactionEqualityDeleteRecordThreshold(),
-              config.compactionDeleteFileThreshold(),
-              config.compactionMaxRewriteBytes(),
-              config.compactionThreads());
+                  config.compactionTargetFileSizeBytes(),
+                  config.compactionMinSmallFiles(),
+                  config.compactionMaxFilesPerRun(),
+                  config.compactionExpireSnapshots(),
+                  config.compactionRetainLast(),
+                  config.compactionEqualityDeleteRecordThreshold(),
+                  config.compactionDeleteFileThreshold(),
+                  config.compactionMaxRewriteBytes(),
+                  config.compactionThreads())
+              .withProgressInterval(config.statsLogIntervalMs());
       this.compactionCommitThreshold = config.compactionCommitThreshold();
     } else {
       this.compactor = null;
       this.compactionCommitThreshold = 0;
     }
     this.expireExec = expireExecutor(config);
+    this.heartbeatWindow =
+        LogEvery.window(config.statsLogIntervalMs())
+            .withTimers("catalog_load_table", "table_commit", "resolve", "fast_forward");
     this.commitsSinceCompaction = 0;
     if (config.equalityDeleteResolverEnabled()) {
       this.resolver =
           new EqualityDeleteResolver(
-              config.equalityDeleteResolverThreads(), config.equalityDeleteResolverKeyCacheBytes());
+              config.equalityDeleteResolverThreads(),
+              config.equalityDeleteResolverKeyCacheBytes(),
+              config.statsLogIntervalMs());
       this.resolverBranch = config.equalityDeleteResolverBranch();
     } else {
       this.resolver = null;
@@ -251,11 +275,13 @@ class Coordinator extends Channel {
     String publishedRef = published == null ? SnapshotRef.MAIN_BRANCH : published;
     long start = System.nanoTime();
     if (resolve) {
+      tableStage(tableIdentifier, "resolving");
       try {
         EqualityDeleteResolver.Result result;
         try {
           result = resolver.resolve(table, resolverBranch);
         } finally {
+          heartbeatWindow.time("resolve", System.nanoTime() - start);
           if (cycle != null) {
             cycle.addResolve(System.nanoTime() - start);
           }
@@ -275,20 +301,24 @@ class Coordinator extends Channel {
         return;
       }
     }
+    tableStage(tableIdentifier, "fast_forward");
     long fastForwardStart = System.nanoTime();
     try {
       table.refresh();
       table.manageSnapshots().fastForwardBranch(publishedRef, resolverBranch).commit();
+      long fastForwardNanos = System.nanoTime() - fastForwardStart;
+      heartbeatWindow.time("fast_forward", fastForwardNanos);
       if (cycle != null) {
-        cycle.addFastForward(System.nanoTime() - fastForwardStart);
+        cycle.addFastForward(fastForwardNanos);
       }
       LOG.info(
-          "Published table {}: {} fast-forwarded to {} snapshot {} in {} ms",
+          "Published table {}: {} fast-forwarded to {} snapshot {} in {} ms, fast_forward_ms={}",
           tableIdentifier,
           publishedRef,
           resolverBranch,
           table.snapshot(resolverBranch).snapshotId(),
-          (System.nanoTime() - start) / 1_000_000);
+          (System.nanoTime() - start) / 1_000_000,
+          fastForwardNanos / 1_000_000);
     } catch (Exception e) {
       LOG.error(
           "Could not fast-forward {} to {} for table {}: {} changed outside the sink, readers stay on its current snapshot until it is fixed",
@@ -304,6 +334,9 @@ class Coordinator extends Channel {
     if (commitState.isCommitIntervalReached()) {
       // send out begin commit
       commitState.startNewCommit();
+      answeredPartitions.clear();
+      tableStages.clear();
+      setPhase("waiting_answers");
       phases =
           new CommitPhases(commitState.currentCommitId(), totalPartitionCount, lastCommitEndNanos);
       Event event =
@@ -331,6 +364,7 @@ class Coordinator extends Channel {
     switch (envelope.event().payload().type()) {
       case DATA_WRITTEN:
         commitState.addResponse(envelope);
+        bufferedDataWritten = commitState.responseCount();
         return true;
       case DATA_COMPLETE:
         commitState.addReady(envelope);
@@ -352,6 +386,8 @@ class Coordinator extends Channel {
       return;
     }
     List<TopicPartitionOffset> assignments = dataComplete.assignments();
+    assignments.forEach(
+        tpo -> answeredPartitions.add(new TopicPartition(tpo.topic(), tpo.partition())));
     String member =
         assignments.isEmpty()
             ? "unassigned"
@@ -387,6 +423,7 @@ class Coordinator extends Channel {
 
   private void commit(boolean partialCommit) {
     String outcome = CommitPhases.FAILED;
+    setPhase("committing");
     try {
       doCommit(partialCommit);
       outcome = CommitPhases.OK;
@@ -406,6 +443,11 @@ class Coordinator extends Channel {
         phases = null;
       }
       lastCommitEndNanos = System.nanoTime();
+      bufferedDataWritten = commitState.responseCount();
+      // the per-commit phase line above has them; idle lines show no stale commit state
+      answeredPartitions.clear();
+      tableStages.clear();
+      setPhase("idle");
     }
   }
 
@@ -419,6 +461,7 @@ class Coordinator extends Channel {
     OffsetDateTime validThroughTs = commitState.validThroughTs(partialCommit);
     long tablesStart = System.nanoTime();
     CommitPhases cycle = phases;
+    commitMap.keySet().forEach(ref -> tableStage(ref.identifier(), "queued"));
 
     try {
       Tasks.foreach(commitMap.entrySet())
@@ -484,11 +527,13 @@ class Coordinator extends Channel {
     // runs on the coordinator thread: no commit starts until every table here is compacted
     long runStart = System.nanoTime();
     long inlineExpiryMs = 0;
+    setPhase("compacting");
     for (TableReference tableRef : commitMap.keySet()) {
       TableIdentifier tableIdentifier = tableRef.identifier();
       long start = System.nanoTime();
+      tableStage(tableIdentifier, "compacting");
       try {
-        Table table = catalog.loadTable(tableIdentifier);
+        Table table = loadTable(tableIdentifier);
         String branch = writeBranch(tableIdentifier);
 
         LOG.info(
@@ -509,7 +554,9 @@ class Coordinator extends Channel {
             tableIdentifier,
             result,
             (System.nanoTime() - start) / 1_000_000);
+        tableStage(tableIdentifier, "compacted");
       } catch (Exception e) {
+        tableStage(tableIdentifier, "compaction_failed");
         LOG.warn(
             "Compaction failed for table {} after {} ms, will retry on next cycle",
             tableIdentifier,
@@ -522,6 +569,17 @@ class Coordinator extends Channel {
         commitState.currentCommitId(),
         commitMap.size(),
         (System.nanoTime() - runStart) / 1_000_000);
+    // the next commit came due while compaction held the coordinator thread: delayed by the part
+    // of the overdue time compaction took
+    long compactionMs = (System.nanoTime() - runStart) / 1_000_000;
+    long nextCommitDelayedMs = Math.min(compactionMs, -commitState.msToNextCommit());
+    if (nextCommitDelayedMs > 0) {
+      LOG.info(
+          "Compaction blocked commits: compaction_ms={} next_commit_delayed_ms={} commit_interval_ms={}",
+          compactionMs,
+          nextCommitDelayedMs,
+          config.commitIntervalMs());
+    }
     if (cycle != null) {
       cycle.compaction(System.nanoTime() - runStart, inlineExpiryMs, expireExec != null);
     }
@@ -549,7 +607,7 @@ class Coordinator extends Channel {
         }
         long start = System.nanoTime();
         try {
-          compactor.expire(catalog.loadTable(tableIdentifier), branches.get(tableIdentifier));
+          compactor.expire(loadTable(tableIdentifier), branches.get(tableIdentifier));
         } catch (Exception e) {
           LOG.warn(
               "Snapshot expiry failed for table {} after {} ms, will retry on next compaction cycle",
@@ -583,9 +641,10 @@ class Coordinator extends Channel {
       CommitPhases cycle) {
     TableIdentifier tableIdentifier = tableReference.identifier();
     long start = System.nanoTime();
+    tableStage(tableIdentifier, "load_table");
     Table table;
     try {
-      table = catalog.loadTable(tableIdentifier);
+      table = loadTable(tableIdentifier);
     } catch (NoSuchTableException e) {
       LOG.warn("Table not found, skipping commit: {}", tableIdentifier, e);
       return;
@@ -645,7 +704,9 @@ class Coordinator extends Channel {
 
     // DATA_WRITTEN events at control offsets below the table's committed ones were committed before
     int staleEvents = envelopeList.size() - payloads.size();
+    long loadedNanos = System.nanoTime();
     if (dataFiles.isEmpty() && deleteFiles.isEmpty()) {
+      tableStage(tableIdentifier, "nothing_to_commit");
       LOG.info(
           "Nothing to commit to table {}, skipping, {} event(s), {} already committed",
           tableIdentifier,
@@ -653,9 +714,15 @@ class Coordinator extends Channel {
           staleEvents);
     } else {
       String taskId = String.format("%s-%s", config.connectorName(), config.taskId());
+      tableStage(tableIdentifier, "committing");
+      // the offset validator runs once per commit attempt: attempts - 1 = retries after conflicts
+      AtomicInteger attempts = new AtomicInteger();
+      long commitStart = System.nanoTime();
       if (deleteFiles.isEmpty()) {
         AppendFiles appendOp =
-            table.newAppend().validateWith(offsetValidator(tableIdentifier, committedOffsets));
+            table
+                .newAppend()
+                .validateWith(offsetValidator(tableIdentifier, committedOffsets, attempts));
         if (branch != null) {
           appendOp.toBranch(branch);
         }
@@ -669,7 +736,9 @@ class Coordinator extends Channel {
         appendOp.commit();
       } else {
         RowDelta deltaOp =
-            table.newRowDelta().validateWith(offsetValidator(tableIdentifier, committedOffsets));
+            table
+                .newRowDelta()
+                .validateWith(offsetValidator(tableIdentifier, committedOffsets, attempts));
         if (branch != null) {
           deltaOp.toBranch(branch);
         }
@@ -683,9 +752,18 @@ class Coordinator extends Channel {
         deleteFiles.forEach(deltaOp::addDeletes);
         deltaOp.commit();
       }
+      long committedNanos = System.nanoTime();
+      heartbeatWindow.time("table_commit", committedNanos - commitStart);
       if (cycle != null) {
-        cycle.addTableCommit(System.nanoTime() - start);
+        cycle.addTableCommit(committedNanos - start);
       }
+      String commitTimings =
+          String.format(
+              Locale.ROOT,
+              "load_ms=%d commit_call_ms=%d commit_attempts=%d",
+              (loadedNanos - start) / 1_000_000,
+              (committedNanos - commitStart) / 1_000_000,
+              attempts.get());
 
       resolveAndPublish(table, tableIdentifier, !deleteFiles.isEmpty(), cycle);
 
@@ -707,7 +785,9 @@ class Coordinator extends Channel {
           envelopeList.size(),
           staleEvents,
           offsetsJson,
+          commitTimings,
           start);
+      tableStage(tableIdentifier, "committed");
     }
   }
 
@@ -721,6 +801,7 @@ class Coordinator extends Channel {
       int events,
       int staleEvents,
       String offsetsJson,
+      String commitTimings,
       long start) {
     long dataRows = dataFiles.stream().mapToLong(DataFile::recordCount).sum();
     long dataBytes = dataFiles.stream().mapToLong(DataFile::fileSizeInBytes).sum();
@@ -738,7 +819,7 @@ class Coordinator extends Channel {
       }
     }
     LOG.info(
-        "Commit complete to table {}, snapshot {}, commit ID {}, valid-through {}, sequence {}, branch {}, {} data file(s) {} rows {} bytes, {} equality-delete file(s) {} rows, {} position-delete file(s) {} rows, {} event(s) {} already committed, offsets {}, {} ms",
+        "Commit complete to table {}, snapshot {}, commit ID {}, valid-through {}, sequence {}, branch {}, {} data file(s) {} rows {} bytes, {} equality-delete file(s) {} rows, {} position-delete file(s) {} rows, {} event(s) {} already committed, offsets {}, {} ms, {}",
         tableIdentifier,
         snapshot == null ? null : snapshot.snapshotId(),
         commitState.currentCommitId(),
@@ -755,17 +836,19 @@ class Coordinator extends Channel {
         events,
         staleEvents,
         offsetsJson,
-        (System.nanoTime() - start) / 1_000_000);
+        (System.nanoTime() - start) / 1_000_000,
+        commitTimings);
   }
 
   private SnapshotAncestryValidator offsetValidator(
-      TableIdentifier tableIdentifier, Map<Integer, Long> expectedOffsets) {
+      TableIdentifier tableIdentifier, Map<Integer, Long> expectedOffsets, AtomicInteger attempts) {
 
     return new SnapshotAncestryValidator() {
       private Map<Integer, Long> lastCommittedOffsets;
 
       @Override
       public boolean validate(Iterable<Snapshot> baseSnapshots) {
+        attempts.incrementAndGet();
         lastCommittedOffsets = lastCommittedOffsets(baseSnapshots);
 
         return expectedOffsets.equals(lastCommittedOffsets);
@@ -827,8 +910,155 @@ class Coordinator extends Channel {
     }
   }
 
+  @Override
+  void start() {
+    super.start();
+    this.heartbeat =
+        ProgressTicker.start(
+            LOG, "coordinator", config.statsLogIntervalMs(), this::heartbeatLine, heartbeatWindow);
+  }
+
+  @Override
+  void stop() {
+    stopHeartbeat();
+    super.stop();
+  }
+
+  private void stopHeartbeat() {
+    ProgressTicker ticker = heartbeat;
+    if (ticker != null) {
+      ticker.close();
+    }
+  }
+
+  private Table loadTable(TableIdentifier tableIdentifier) {
+    long start = System.nanoTime();
+    try {
+      return catalog.loadTable(tableIdentifier);
+    } finally {
+      heartbeatWindow.time("catalog_load_table", System.nanoTime() - start);
+    }
+  }
+
+  private void setPhase(String newPhase) {
+    phaseStartNanos = System.nanoTime();
+    phase = newPhase;
+  }
+
+  private void tableStage(TableIdentifier tableIdentifier, String stage) {
+    tableStages.put(tableIdentifier.toString(), new TableStage(stage, System.nanoTime()));
+  }
+
+  /** A table's stage in the current commit or compaction run, and when it entered it. */
+  private static final class TableStage {
+    private final String stage;
+    private final long sinceNanos;
+
+    TableStage(String stage, long sinceNanos) {
+      this.stage = stage;
+      this.sinceNanos = sinceNanos;
+    }
+  }
+
+  /**
+   * The heartbeat: what the coordinator is doing right now and for how long, the commit's answers
+   * (and who is missing), the tables in flight, and JVM heap/GC; the ticker appends the catalog and
+   * commit call timers of the interval. A table resolving or fast-forwarding names the phase.
+   */
+  String heartbeatLine() {
+    long now = System.nanoTime();
+    String current = phase;
+    long since = phaseStartNanos;
+    TableStage specific = null;
+    for (TableStage stage : tableStages.values()) {
+      boolean resolving = "resolving".equals(stage.stage);
+      if ((resolving || "fast_forward".equals(stage.stage))
+          && (specific == null
+              || (resolving && !"resolving".equals(specific.stage))
+              || (stage.stage.equals(specific.stage) && stage.sinceNanos < specific.sinceNanos))) {
+        specific = stage;
+      }
+    }
+    if (specific != null) {
+      current = specific.stage;
+      since = specific.sinceNanos;
+    } else if ("compacting".equals(current)
+        && compactor != null
+        && "expire".equals(compactor.phase())) {
+      current = "expiring";
+    }
+    UUID commitId = commitState.currentCommitId();
+    StringBuilder sb = new StringBuilder(512);
+    sb.append("Coordinator state: phase=").append(current);
+    sb.append(" phase_elapsed_ms=").append((now - since) / 1_000_000);
+    sb.append(" commit_id=").append(commitId);
+    sb.append(" answers=")
+        .append(answeredPartitions.size())
+        .append('/')
+        .append(totalPartitionCount);
+    if ("waiting_answers".equals(current)) {
+      sb.append(" missing=").append(missingPartitions());
+    }
+    sb.append(" buffered_data_written=").append(bufferedDataWritten);
+    sb.append(" ms_to_timeout=").append(commitId == null ? -1 : commitState.msToTimeout());
+    long toNext = commitState.msToNextCommit();
+    if (commitId == null) {
+      sb.append(" ms_to_next_commit=").append(toNext);
+    } else if (!"waiting_answers".equals(current)) {
+      // committing, resolving or compacting past the interval delays the next commit
+      sb.append(" next_commit_overdue_ms=").append(Math.max(0, -toNext));
+    }
+    long lastEnd = lastCommitEndNanos;
+    sb.append(" last_commit_end_ago_ms=").append(lastEnd < 0 ? -1 : (now - lastEnd) / 1_000_000);
+    Future<?> expiryRun = expiry;
+    if (expireExec != null) {
+      sb.append(" async_expiry=")
+          .append(expiryRun == null || expiryRun.isDone() ? "idle" : "running");
+    }
+    Map<String, String> tables = Maps.newTreeMap();
+    tableStages.forEach(
+        (table, stage) ->
+            tables.put(table, stage.stage + ":" + (now - stage.sinceNanos) / 1_000_000 + "ms"));
+    sb.append(" tables=").append(tables);
+    sb.append(jvm.fields());
+    return sb.toString();
+  }
+
+  /** Partitions without DATA_COMPLETE for the current commit, by member client id, capped. */
+  private String missingPartitions() {
+    Map<String, String> missing = Maps.newTreeMap();
+    int membersShown = 0;
+    int membersMissing = 0;
+    for (MemberDescription member : members) {
+      List<TopicPartition> notReady =
+          member.assignment().topicPartitions().stream()
+              .filter(tp -> !answeredPartitions.contains(tp))
+              .sorted(new CommitterImpl.TopicPartitionComparator())
+              .collect(Collectors.toList());
+      if (notReady.isEmpty()) {
+        continue;
+      }
+      membersMissing++;
+      if (membersShown < 10) {
+        membersShown++;
+        String shown =
+            notReady.stream()
+                .limit(5)
+                .map(TopicPartition::toString)
+                .collect(Collectors.joining(","));
+        missing.put(
+            String.valueOf(member.clientId()),
+            "[" + shown + (notReady.size() > 5 ? ",+" + (notReady.size() - 5) : "") + "]");
+      }
+    }
+    return membersMissing > membersShown
+        ? missing + "+" + (membersMissing - membersShown) + "_members"
+        : missing.toString();
+  }
+
   void terminate() {
     this.terminated = true;
+    stopHeartbeat();
 
     exec.shutdownNow();
     if (expireExec != null) {

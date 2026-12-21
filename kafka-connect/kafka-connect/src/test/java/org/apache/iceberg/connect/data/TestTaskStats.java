@@ -27,6 +27,8 @@ import java.io.File;
 import java.io.IOException;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.PartitionSpec;
@@ -37,6 +39,8 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.connect.IcebergSinkConfig;
 import org.apache.iceberg.connect.TableSinkConfig;
 import org.apache.iceberg.connect.events.TableReference;
+import org.apache.iceberg.connect.streamkap.ProgressTicker;
+import org.apache.iceberg.connect.streamkap.TestProgressTicker;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
@@ -106,12 +110,52 @@ public class TestTaskStats {
     stats.endBatch(10, 5_000_000, 1, 4);
     assertThat(stats.write().flush())
         .contains("put_calls=2", "records=20", "tombstones=1")
-        .contains("partitions_opened=4", "open_table_writers=1", "open_partitions=4");
+        .contains("partitions_opened=4", "open_table_writers=1", "open_partitions=4")
+        .contains("open_files=0", "heap_used_mb=", "heap_max_mb=");
   }
 
   @Test
-  public void testDisabledByZeroInterval() {
+  public void testDisabledByZeroInterval() throws InterruptedException {
     assertThat(TaskStats.create(config(0))).isSameAs(TaskStats.DISABLED);
+    try (ProgressTicker ticker = TaskStats.DISABLED.closeProgress("commit", 3, 9)) {
+      assertThat(ticker.isRunning()).isFalse();
+    }
+    TestProgressTicker.awaitNoTickerThreads();
+  }
+
+  @Test
+  public void testCloseProgressWhileWritersClose() throws InterruptedException {
+    TaskStats stats = TaskStats.create(config(10));
+    stats.fileCreated(1_000_000);
+    stats.fileCreated(1_000_000);
+    List<String> lines = new CopyOnWriteArrayList<>();
+    Consumer<String> listener = lines::add;
+    ProgressTicker.addListener(listener);
+    try (ProgressTicker ticker = stats.closeProgress("revoke", 3, 9)) {
+      stats.tableWriterClosed();
+      stats.fileClosed(TaskStats.DATA_FILE_CLOSE, "data", 100, 4_000_000);
+      long deadline = System.nanoTime() + 10_000_000_000L;
+      while (lines.stream().noneMatch(l -> l.contains("data_file_close_calls=1"))
+          && System.nanoTime() < deadline) {
+        Thread.sleep(5);
+      }
+    } finally {
+      ProgressTicker.removeListener(listener);
+    }
+    assertThat(lines)
+        .anySatisfy(
+            line ->
+                assertThat(line)
+                    .startsWith("Task close progress: task=c-0 reason=revoke elapsed_ms=")
+                    .contains("table_writers_closed=1/3", "partitions=9", "files_closed=1/2")
+                    .contains("bytes_closed=100", "files_per_s=", "heap_used_mb=", "heap_max_mb=")
+                    .contains(
+                        " window_ms=", "data_file_close_calls=1", "data_file_close_max_ms=4.000")
+                    .contains("equality_delete_file_close_calls=0")
+                    .contains("position_delete_file_close_calls=0", "file_create_calls=0"));
+    // the per-commit close line still counts it
+    assertThat(stats.close().flush()).contains("data_file_close_calls=1", "file_create_calls=2");
+    TestProgressTicker.awaitNoTickerThreads();
   }
 
   private static IcebergSinkConfig config(long statsIntervalMs) {

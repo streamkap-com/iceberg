@@ -21,7 +21,6 @@ package org.apache.iceberg.connect.data;
 import java.io.IOException;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.StructLike;
-import org.apache.iceberg.connect.streamkap.LogEvery;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.deletes.EqualityDeleteWriter;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
@@ -45,9 +44,9 @@ class TimedFileWriterFactory implements FileWriterFactory<Record> {
   private static final Logger LOG = LoggerFactory.getLogger(TimedFileWriterFactory.class);
 
   private final FileWriterFactory<Record> delegate;
-  private final LogEvery.Stats stats;
+  private final TaskStats stats;
 
-  TimedFileWriterFactory(FileWriterFactory<Record> delegate, LogEvery.Stats stats) {
+  TimedFileWriterFactory(FileWriterFactory<Record> delegate, TaskStats stats) {
     this.delegate = delegate;
     this.stats = stats;
   }
@@ -103,12 +102,18 @@ class TimedFileWriterFactory implements FileWriterFactory<Record> {
 
     @Override
     public PositionOutputStream create() {
-      return new TimedStream(file.create(), this);
+      long start = System.nanoTime();
+      PositionOutputStream stream = file.create();
+      stats.fileCreated(System.nanoTime() - start);
+      return new TimedStream(stream, this);
     }
 
     @Override
     public PositionOutputStream createOrOverwrite() {
-      return new TimedStream(file.createOrOverwrite(), this);
+      long start = System.nanoTime();
+      PositionOutputStream stream = file.createOrOverwrite();
+      stats.fileCreated(System.nanoTime() - start);
+      return new TimedStream(stream, this);
     }
 
     @Override
@@ -168,9 +173,7 @@ class TimedFileWriterFactory implements FileWriterFactory<Record> {
       long start = System.nanoTime();
       stream.close();
       long nanos = System.nanoTime() - start;
-      stats.time(file.timer, nanos);
-      stats.count(file.type + "_files", 1);
-      stats.count(file.type + "_bytes", bytes);
+      stats.fileClosed(file.timer, file.type, bytes, nanos);
       LOG.debug(
           "Closed {} file {} ({} bytes) in {} ms",
           file.type,

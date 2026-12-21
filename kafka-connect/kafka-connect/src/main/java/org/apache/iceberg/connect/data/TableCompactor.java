@@ -26,10 +26,13 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -53,6 +56,7 @@ import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
 import org.apache.iceberg.actions.RewriteFileGroup;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
 import org.apache.iceberg.connect.streamkap.LogEvery;
+import org.apache.iceberg.connect.streamkap.ProgressTicker;
 import org.apache.iceberg.data.BaseDeleteLoader;
 import org.apache.iceberg.data.DeleteFilter;
 import org.apache.iceberg.data.DeleteLoader;
@@ -71,6 +75,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.FileWriterFactory;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFileFactory;
+import org.apache.iceberg.io.SupportsBulkOperations;
 import org.apache.iceberg.io.TaskWriter;
 import org.apache.iceberg.io.UnpartitionedWriter;
 import org.apache.iceberg.io.WriteResult;
@@ -117,6 +122,10 @@ public class TableCompactor {
   private final int deleteFileThreshold;
   private final long maxRewriteBytes;
   private final int threads;
+  // Streamkap: progress lines every this many ms while a compaction or an expiry runs; 0 = off
+  private long progressIntervalMs;
+  // the stage of the running compact() (plan, rewrite, commit, sweep, expire), idle between runs
+  private volatile String phase = "idle";
 
   public TableCompactor(
       long targetFileSizeBytes,
@@ -188,6 +197,20 @@ public class TableCompactor {
   }
 
   /**
+   * While a compaction or a snapshot expiry runs, log a progress line every {@code intervalMs}
+   * (groups and files done, bytes, ETA, the interval's per-file timers); 0 disables.
+   */
+  public TableCompactor withProgressInterval(long intervalMs) {
+    this.progressIntervalMs = Math.max(0, intervalMs);
+    return this;
+  }
+
+  /** The stage of the compact() running now, {@code idle} when none: for the coordinator line. */
+  public String phase() {
+    return phase;
+  }
+
+  /**
    * Compact the given table on the given branch: rewrite the file groups the planner selects (small
    * files, files with too many deletes), drop the delete files that become dangling, then sweep any
    * other dangling delete files and optionally expire snapshots.
@@ -205,7 +228,25 @@ public class TableCompactor {
    * a caller that expires elsewhere passes false and calls {@link #expire(Table, String)} itself.
    */
   public CompactionResult compact(Table table, String branch, boolean expire) {
+    CompactProgress progress = new CompactProgress(table.name(), branch, progressIntervalMs);
+    try (ProgressTicker ticker =
+        ProgressTicker.start(
+            LOG, "compact", progressIntervalMs, progress::line, progress.interval)) {
+      return compact(table, branch, expire, progress);
+    } finally {
+      phase = "idle";
+    }
+  }
+
+  private void enter(CompactProgress progress, String stage) {
+    progress.phase = stage;
+    phase = stage;
+  }
+
+  private CompactionResult compact(
+      Table table, String branch, boolean expire, CompactProgress progress) {
     long start = System.nanoTime();
+    enter(progress, "plan");
     table.refresh();
 
     CompactionPlan plan = plan(table, branch);
@@ -214,9 +255,12 @@ public class TableCompactor {
     int filesAdded = 0;
     int deleteFilesRemoved = 0;
     if (plan.hasWork()) {
-      filesAdded = execute(table, branch, plan).size();
+      progress.planned(plan);
+      enter(progress, "rewrite");
+      filesAdded = execute(table, branch, plan, progress).size();
       filesRemoved = plan.rewrittenFileCount();
       deleteFilesRemoved = plan.danglingDeletes().size();
+      progress.deleteFilesRemoved = deleteFilesRemoved;
       LOG.info(
           "Compaction complete for table {}: merged {} files into {} files, removed {} deletes",
           table.name(),
@@ -226,8 +270,10 @@ public class TableCompactor {
     }
 
     long rewritten = System.nanoTime();
+    enter(progress, "sweep");
     try {
       deleteFilesRemoved += removeDanglingDeletes(table, branch);
+      progress.deleteFilesRemoved = deleteFilesRemoved;
     } catch (Exception e) {
       LOG.warn(
           "Dangling delete sweep failed for table {}, will retry on next compaction cycle",
@@ -239,6 +285,7 @@ public class TableCompactor {
     // expire on every check, not only after a rewrite: sink commits alone grow metadata.json
     int expiredSnapshots = 0;
     if (expire) {
+      enter(progress, "expire");
       try {
         expiredSnapshots = expireCheckingOffsets(table, branch);
       } catch (Exception e) {
@@ -433,15 +480,16 @@ public class TableCompactor {
 
   /** Rewrites the planned groups and commits them in one {@link RewriteFiles} on the branch. */
   List<DataFile> execute(Table table, String branch, CompactionPlan plan) {
+    CompactProgress progress = new CompactProgress(table.name(), branch, 0);
+    progress.planned(plan);
+    return execute(table, branch, plan, progress);
+  }
+
+  private List<DataFile> execute(
+      Table table, String branch, CompactionPlan plan, CompactProgress groupStats) {
     List<DataFile> addedFiles = Lists.newArrayList();
     CachingDeleteLoader deleteLoader =
         new CachingDeleteLoader(table.io()::newInputFile, DELETE_CACHE_MAX_BYTES);
-    // one line per run, flushed after the commit: where the rewrite time went, per group and file
-    LogEvery.Stats groupStats =
-        LogEvery.stats(
-                LOG, "Compaction per-group stats for table " + table.name() + ":", Long.MAX_VALUE)
-            .withTimers(
-                "rewrite_group", "file_open_footer", "file_read_filter_write", "writer_close");
     long rewriteStart = System.nanoTime();
     try {
       if (threads > 1 && plan.groups().size() > 1) {
@@ -474,6 +522,9 @@ public class TableCompactor {
     }
 
     long commitStart = System.nanoTime();
+    if (groupStats.phase.equals("rewrite")) {
+      enter(groupStats, "commit");
+    }
     try {
       rewrite.commit();
     } catch (CommitStateUnknownException e) {
@@ -823,7 +874,7 @@ public class TableCompactor {
       Table table,
       List<RewriteFileGroup> groups,
       DeleteLoader deleteLoader,
-      LogEvery.Stats groupStats) {
+      CompactProgress groupStats) {
     List<DataFile> added = Collections.synchronizedList(Lists.newArrayList());
     ExecutorService pool =
         ThreadPools.newFixedThreadPool("iceberg-compact", Math.min(threads, groups.size()));
@@ -843,7 +894,8 @@ public class TableCompactor {
   }
 
   private List<DataFile> rewriteFiles(
-      Table table, RewriteFileGroup group, DeleteLoader deleteLoader, LogEvery.Stats groupStats) {
+      Table table, RewriteFileGroup group, DeleteLoader deleteLoader, CompactProgress groupStats) {
+    groupStats.busyThreads.incrementAndGet();
     long groupStart = System.nanoTime();
     Map<String, String> tableProps = Maps.newHashMap(table.properties());
     String formatStr =
@@ -924,6 +976,7 @@ public class TableCompactor {
           skippedRecords += readCount[0] - writtenCount;
         } finally {
           groupStats.time("file_read_filter_write", System.nanoTime() - opened);
+          groupStats.fileDone(task.file().fileSizeInBytes());
         }
       }
 
@@ -939,6 +992,7 @@ public class TableCompactor {
       groupStats.time("writer_close", System.nanoTime() - closeStart);
       groupStats.time("rewrite_group", System.nanoTime() - groupStart);
       List<DataFile> newFiles = Lists.newArrayList(result.dataFiles());
+      groupStats.groupDone(newFiles);
 
       LOG.debug(
           "Rewrote {} files into {} files for table {}",
@@ -963,6 +1017,8 @@ public class TableCompactor {
         writer.close();
       } catch (IOException e) {
         LOG.warn("Failed to close writer during compaction", e);
+      } finally {
+        groupStats.busyThreads.decrementAndGet();
       }
     }
   }
@@ -990,13 +1046,46 @@ public class TableCompactor {
     ExpireSnapshots expire =
         table.expireSnapshots().expireOlderThan(expireTimestamp).retainLast(retainLastSnapshots);
 
-    List<Snapshot> expired = expire.apply();
-    if (expired.isEmpty()) {
-      LOG.debug("No snapshots to expire for table {}", table.name());
-      return 0;
+    // Streamkap: a progress line while expiry plans, commits and deletes files
+    long start = System.nanoTime();
+    AtomicLong filesDeleted = new AtomicLong();
+    boolean bulk = table.io() instanceof SupportsBulkOperations;
+    if (!bulk) {
+      // count deletes one by one; a bulk FileIO deletes in batches we can't count, and keeps
+      // its batching
+      FileIO io = table.io();
+      expire.deleteWith(
+          path -> {
+            io.deleteFile(path);
+            filesDeleted.incrementAndGet();
+          });
     }
-
-    expire.commit();
+    String[] stage = {"plan"};
+    int[] snapshots = {-1};
+    List<Snapshot> expired;
+    try (ProgressTicker ticker =
+        ProgressTicker.start(
+            LOG,
+            "expire",
+            progressIntervalMs,
+            () ->
+                String.format(
+                    Locale.ROOT,
+                    "Snapshot expiry progress for table %s: phase=%s elapsed_ms=%d snapshots_expired=%d files_deleted=%s",
+                    table.name(),
+                    stage[0],
+                    (System.nanoTime() - start) / 1_000_000,
+                    snapshots[0],
+                    bulk ? "bulk" : String.valueOf(filesDeleted.get())))) {
+      expired = expire.apply();
+      snapshots[0] = expired.size();
+      if (expired.isEmpty()) {
+        LOG.debug("No snapshots to expire for table {}", table.name());
+        return 0;
+      }
+      stage[0] = "commit_and_delete_files";
+      expire.commit();
+    }
 
     LOG.info(
         "Expired {} snapshot(s) for table {}, retained last {}",
@@ -1149,6 +1238,106 @@ public class TableCompactor {
   }
 
   /** What one compaction run rewrites, from the branch head it planned on. */
+  /**
+   * Streamkap: one compaction run's live progress, read by its ticker, and its per-group timers:
+   * into the per-run line flushed after the commit and into the progress interval.
+   */
+  private static final class CompactProgress {
+    private final String table;
+    private final String branch;
+    private final long startNanos = System.nanoTime();
+    // one line per run, flushed after the commit: where the rewrite time went, per group and file
+    private final LogEvery.Stats run;
+    private final LogEvery.Stats interval;
+    private volatile String phase = "plan";
+    private volatile int groupsTotal;
+    private volatile int filesTotal;
+    private final AtomicInteger groupsDone = new AtomicInteger();
+    private final AtomicLong filesDone = new AtomicLong();
+    private final AtomicLong bytesIn = new AtomicLong();
+    private final AtomicLong bytesOut = new AtomicLong();
+    private final AtomicLong filesOut = new AtomicLong();
+    private final AtomicInteger busyThreads = new AtomicInteger();
+    private volatile int deleteFilesRemoved;
+    // ticker thread only
+    private long lastTickFiles;
+    private long lastTickNanos = startNanos;
+
+    CompactProgress(String table, String branch, long progressIntervalMs) {
+      this.table = table;
+      this.branch = branch;
+      String[] timers = {
+        "rewrite_group", "file_open_footer", "file_read_filter_write", "writer_close"
+      };
+      this.run =
+          LogEvery.stats(LOG, "Compaction per-group stats for table " + table + ":", Long.MAX_VALUE)
+              .withTimers(timers);
+      this.interval = LogEvery.window(progressIntervalMs).withTimers(timers);
+    }
+
+    void planned(CompactionPlan plan) {
+      groupsTotal = plan.groups().size();
+      filesTotal = plan.rewrittenFileCount();
+    }
+
+    void time(String name, long nanos) {
+      run.time(name, nanos);
+      interval.time(name, nanos);
+    }
+
+    void fileDone(long bytes) {
+      filesDone.incrementAndGet();
+      bytesIn.addAndGet(bytes);
+    }
+
+    void groupDone(List<DataFile> newFiles) {
+      groupsDone.incrementAndGet();
+      filesOut.addAndGet(newFiles.size());
+      bytesOut.addAndGet(newFiles.stream().mapToLong(DataFile::fileSizeInBytes).sum());
+    }
+
+    String flush() {
+      return run.flush();
+    }
+
+    /** Null during expiry: the expiry's own progress line covers it. */
+    String line() {
+      String current = phase;
+      if ("expire".equals(current)) {
+        return null;
+      }
+      long now = System.nanoTime();
+      long files = filesDone.get();
+      double perSecond = (files - lastTickFiles) * 1e9 / Math.max(1, now - lastTickNanos);
+      // nothing finished this interval (large files): estimate from the run's average instead
+      double etaRate = perSecond > 0 ? perSecond : files * 1e9 / Math.max(1, now - startNanos);
+      long etaMs =
+          "rewrite".equals(current) && etaRate > 0
+              ? (long) ((filesTotal - files) / etaRate * 1000)
+              : -1;
+      lastTickFiles = files;
+      lastTickNanos = now;
+      return String.format(
+          Locale.ROOT,
+          "Compaction progress for table %s branch %s: phase=%s elapsed_ms=%d groups_done=%d/%d files_rewritten=%d/%d bytes_in=%d files_out=%d bytes_out=%d delete_files_removed=%d files_per_s=%.1f eta_ms=%d busy_threads=%d",
+          table,
+          branch,
+          current,
+          (now - startNanos) / 1_000_000,
+          groupsDone.get(),
+          groupsTotal,
+          files,
+          filesTotal,
+          bytesIn.get(),
+          filesOut.get(),
+          bytesOut.get(),
+          deleteFilesRemoved,
+          perSecond,
+          etaMs,
+          busyThreads.get());
+    }
+  }
+
   static class CompactionPlan {
     static final CompactionPlan EMPTY = new CompactionPlan(null, List.of(), Set.of(), Map.of());
 

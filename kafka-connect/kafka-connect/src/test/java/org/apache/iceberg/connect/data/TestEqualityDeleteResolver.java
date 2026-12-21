@@ -29,6 +29,8 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -42,6 +44,8 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.connect.IcebergSinkConfig;
 import org.apache.iceberg.connect.TableSinkConfig;
 import org.apache.iceberg.connect.events.TableReference;
+import org.apache.iceberg.connect.streamkap.ProgressTicker;
+import org.apache.iceberg.connect.streamkap.TestProgressTicker;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
@@ -209,6 +213,52 @@ public class TestEqualityDeleteResolver {
     EqualityDeleteResolver.Result uncached = new EqualityDeleteResolver(1, 0).resolve(table, null);
     assertThat(uncached.details().cacheMisses()).containsEntry("disabled", 1L);
     assertThat(uncached.details().scanThreads()).isEqualTo(1);
+  }
+
+  @Test
+  public void testProgressLinesWhileASlowResolveRuns() throws Exception {
+    Table table = newTable("progress", PartitionSpec.builderFor(SCHEMA).bucket("id", 8).build());
+    upsert(table, null, rows(0, 200, "v"));
+    upsert(table, null, rows(0, 200, "u"));
+    Map<Long, List<String>> before = readById(table);
+    EqualityDeleteResolver resolver = new EqualityDeleteResolver(2, 0, 20);
+    // each target file takes 60 ms: the resolve spans many 20 ms intervals
+    resolver.setTargetFileHook(
+        () -> {
+          try {
+            Thread.sleep(60);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        });
+    List<String> lines = new CopyOnWriteArrayList<>();
+    Consumer<String> listener = lines::add;
+    ProgressTicker.addListener(listener);
+    EqualityDeleteResolver.Result result;
+    try {
+      result = resolver.resolve(table, null);
+    } finally {
+      ProgressTicker.removeListener(listener);
+    }
+
+    assertThat(result.deletedRows()).isEqualTo(200);
+    assertThat(readById(table)).isEqualTo(before);
+    assertThat(lines)
+        .anySatisfy(
+            line ->
+                assertThat(line)
+                    .startsWith(
+                        "Resolve progress for table " + table.name() + " branch main: phase=scan ")
+                    .contains("elapsed_ms=", "delete_files_loaded=8/8", "target_files_done=")
+                    .contains("/8 pct=", "skipped=", "rows_scanned=", "rows_deleted=")
+                    .contains("position_delete_files=", "files_per_s=", "eta_ms=")
+                    .contains("busy_threads=", "/2", " window_ms=", "open_footer_calls=")
+                    .contains("key_column_read_calls=", "membership_scan_calls=")
+                    .contains("generic_read_scan_calls=", "position_delete_close_calls=")
+                    .contains("delete_file_load_calls="));
+    // the whole-run line is still logged at the end
+    assertThat(result.fileStats()).contains("Resolver per-file stats for table");
+    TestProgressTicker.awaitNoTickerThreads();
   }
 
   @Test

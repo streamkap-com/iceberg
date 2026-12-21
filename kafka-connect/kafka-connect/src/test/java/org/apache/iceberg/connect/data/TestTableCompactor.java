@@ -21,7 +21,9 @@ package org.apache.iceberg.connect.data;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
@@ -29,7 +31,9 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
@@ -48,12 +52,17 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.connect.IcebergSinkConfig;
 import org.apache.iceberg.connect.TableSinkConfig;
 import org.apache.iceberg.connect.events.TableReference;
+import org.apache.iceberg.connect.streamkap.ProgressTicker;
+import org.apache.iceberg.connect.streamkap.TestProgressTicker;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.TaskWriter;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
@@ -558,6 +567,96 @@ public class TestTableCompactor {
     assertThat(table.snapshots()).hasSize(1);
     assertThat(table.currentSnapshot().snapshotId()).isEqualTo(headBefore);
     assertThat(countRecords()).isEqualTo(30);
+  }
+
+  @Test
+  public void testCompactionAndExpiryProgressLines() throws Exception {
+    for (int batch = 0; batch < 5; batch++) {
+      writeRecords(batch * 10, 10);
+    }
+    // every data file read and every expired file delete takes 30 ms: both span many intervals
+    Table slow = spy(table);
+    doReturn(new SlowFileIO(table.io(), 30)).when(slow).io();
+    TableCompactor compactor =
+        new TableCompactor(512 * 1024 * 1024, 2, 100, true, 1, 50_000, 1000, Long.MAX_VALUE)
+            .withProgressInterval(10);
+    List<String> lines = new CopyOnWriteArrayList<>();
+    Consumer<String> listener = lines::add;
+    ProgressTicker.addListener(listener);
+    TableCompactor.CompactionResult result;
+    try {
+      result = compactor.compact(slow, null);
+    } finally {
+      ProgressTicker.removeListener(listener);
+    }
+
+    assertThat(result.filesRemoved()).isEqualTo(5);
+    assertThat(result.snapshotsExpired()).isEqualTo(5);
+    assertThat(countRecords()).isEqualTo(50);
+    assertThat(lines)
+        .anySatisfy(
+            line ->
+                assertThat(line)
+                    .startsWith("Compaction progress for table " + table.name() + " branch null: ")
+                    .contains("phase=rewrite", "elapsed_ms=", "groups_done=0/1")
+                    .contains("files_rewritten=", "/5 bytes_in=", "files_out=", "bytes_out=")
+                    .contains("delete_files_removed=0", "files_per_s=", "eta_ms=")
+                    .contains("busy_threads=1", " window_ms=", "rewrite_group_calls=")
+                    .contains("file_open_footer_calls=", "file_read_filter_write_calls=")
+                    .contains("writer_close_calls="));
+    assertThat(lines)
+        .anySatisfy(
+            line ->
+                assertThat(line)
+                    .startsWith("Snapshot expiry progress for table " + table.name() + ": ")
+                    .contains("phase=commit_and_delete_files", "elapsed_ms=")
+                    .contains("snapshots_expired=5", "files_deleted="));
+    // during expiry the expiry line alone reports
+    assertThat(lines)
+        .noneMatch(line -> line.startsWith("Compaction progress") && line.contains("phase=expire"));
+    assertThat(compactor.phase()).isEqualTo("idle");
+    TestProgressTicker.awaitNoTickerThreads();
+  }
+
+  /** Delegates to a real FileIO, sleeping before every read open and every delete. */
+  private static class SlowFileIO implements FileIO {
+    private final FileIO delegate;
+    private final long sleepMs;
+
+    SlowFileIO(FileIO delegate, long sleepMs) {
+      this.delegate = delegate;
+      this.sleepMs = sleepMs;
+    }
+
+    private void pause() {
+      try {
+        Thread.sleep(sleepMs);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+
+    @Override
+    public InputFile newInputFile(String path) {
+      pause();
+      return delegate.newInputFile(path);
+    }
+
+    @Override
+    public OutputFile newOutputFile(String path) {
+      return delegate.newOutputFile(path);
+    }
+
+    @Override
+    public void deleteFile(String path) {
+      pause();
+      delegate.deleteFile(path);
+    }
+
+    @Override
+    public Map<String, String> properties() {
+      return delegate.properties();
+    }
   }
 
   @Test
