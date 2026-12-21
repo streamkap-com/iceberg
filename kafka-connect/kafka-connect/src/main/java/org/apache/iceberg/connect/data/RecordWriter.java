@@ -28,4 +28,9 @@ interface RecordWriter extends Cloneable {
   List<IcebergWriterResult> complete();
 
   void close();
+
+  /** Partition writers currently open (Streamkap stats gauge). */
+  default int openPartitions() {
+    return 0;
+  }
 }

@@ -43,7 +43,8 @@ class UnpartitionedDeltaWriter extends BaseDeltaTaskWriter {
       Set<Integer> identifierFieldIds,
       boolean upsertMode,
       boolean hardDeleteEnabled,
-      String hardDeleteField) {
+      String hardDeleteField,
+      boolean keyOnlyDeletes) {
     super(
         spec,
         format,
@@ -55,7 +56,8 @@ class UnpartitionedDeltaWriter extends BaseDeltaTaskWriter {
         identifierFieldIds,
         upsertMode,
         hardDeleteEnabled,
-        hardDeleteField);
+        hardDeleteField,
+        keyOnlyDeletes);
     this.writer = new RowDataDeltaWriter(null);
   }
 

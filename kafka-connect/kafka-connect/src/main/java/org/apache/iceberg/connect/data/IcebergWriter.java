@@ -23,6 +23,9 @@ import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.connect.IcebergSinkConfig;
 import org.apache.iceberg.connect.events.TableReference;
@@ -32,13 +35,18 @@ import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.kafka.connect.errors.DataException;
 import org.apache.kafka.connect.sink.SinkRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 class IcebergWriter implements RecordWriter {
+  private static final Logger LOG = LoggerFactory.getLogger(IcebergWriter.class);
+
   private final Table table;
   private final TableReference tableReference;
   private final IcebergSinkConfig config;
   private final List<String> keyFieldNames;
   private final List<IcebergWriterResult> writerResults;
+  private final TaskStats stats;
 
   private RecordConverter recordConverter;
   private TaskWriter<Record> writer;
@@ -48,6 +56,16 @@ class IcebergWriter implements RecordWriter {
       TableReference tableReference,
       IcebergSinkConfig config,
       List<String> keyFieldNames) {
+    this(table, tableReference, config, keyFieldNames, TaskStats.DISABLED);
+  }
+
+  IcebergWriter(
+      Table table,
+      TableReference tableReference,
+      IcebergSinkConfig config,
+      List<String> keyFieldNames,
+      TaskStats stats) {
+    this.stats = stats;
     this.table = table;
     this.tableReference = tableReference;
     this.config = config;
@@ -57,7 +75,8 @@ class IcebergWriter implements RecordWriter {
   }
 
   private void initNewWriter() {
-    this.writer = RecordUtils.createTableWriter(table, tableReference, config, keyFieldNames);
+    this.writer =
+        RecordUtils.createTableWriter(table, tableReference, config, keyFieldNames, stats);
     this.recordConverter = new RecordConverter(table, config);
   }
 
@@ -65,8 +84,13 @@ class IcebergWriter implements RecordWriter {
   public void write(SinkRecord record) {
     try {
       // ignore tombstones...
-      if (record.value() != null) {
+      if (record.value() == null) {
+        stats.tombstone();
+      } else {
+        boolean timed = stats.isEnabled();
+        long start = timed ? System.nanoTime() : 0;
         Record row = convertToRow(record);
+        long converted = timed ? System.nanoTime() : 0;
 
         String cdcField = config.tablesCdcField();
         if (cdcField != null) {
@@ -77,6 +101,9 @@ class IcebergWriter implements RecordWriter {
         }
 
         writer.write(row);
+        if (timed) {
+          stats.record(converted - start, System.nanoTime() - converted);
+        }
       }
     } catch (Exception e) {
       throw new DataException(
@@ -126,7 +153,7 @@ class IcebergWriter implements RecordWriter {
 
     if (!updates.empty()) {
       // complete the current file
-      flush();
+      flush("schema change");
       // apply the schema updates, this will refresh the table
       SchemaUtils.applySchemaUpdates(table, updates);
       // initialize a new writer with the new schema
@@ -138,13 +165,17 @@ class IcebergWriter implements RecordWriter {
     return row;
   }
 
-  private void flush() {
+  private void flush(String reason) {
     WriteResult writeResult;
+    long start = System.nanoTime();
     try {
       writeResult = writer.complete();
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
+    long closeNanos = System.nanoTime() - start;
+    stats.close().time(TaskStats.TABLE_WRITER_CLOSE, closeNanos);
+    logClose(reason, writeResult, closeNanos / 1_000_000);
 
     writerResults.add(
         new IcebergWriterResult(
@@ -156,7 +187,7 @@ class IcebergWriter implements RecordWriter {
 
   @Override
   public List<IcebergWriterResult> complete() {
-    flush();
+    flush("commit");
 
     List<IcebergWriterResult> result = Lists.newArrayList(writerResults);
     writerResults.clear();
@@ -166,10 +197,69 @@ class IcebergWriter implements RecordWriter {
 
   @Override
   public void close() {
+    long start = System.nanoTime();
     try {
       writer.close();
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
+    // revoke or stop: open files are closed (uploaded) and never committed
+    BaseDeltaTaskWriter delta = deltaWriter();
+    LOG.info(
+        "Closed writer for table {} on revoke or stop in {} ms: {} partition(s) on {} thread(s), inserts/updates/deletes {}, its files are discarded uncommitted",
+        tableReference.identifier(),
+        (System.nanoTime() - start) / 1_000_000,
+        delta == null ? null : delta.closedPartitions(),
+        delta == null ? null : delta.closeThreadsUsed(),
+        delta == null ? null : delta.operationCounts());
+  }
+
+  @Override
+  public int openPartitions() {
+    BaseDeltaTaskWriter delta = deltaWriter();
+    return delta == null ? 1 : delta.openPartitions();
+  }
+
+  private BaseDeltaTaskWriter deltaWriter() {
+    return writer instanceof BaseDeltaTaskWriter ? (BaseDeltaTaskWriter) writer : null;
+  }
+
+  /** One line per writer close: how long, how many partitions and files, what was written. */
+  private void logClose(String reason, WriteResult result, long closeMs) {
+    BaseDeltaTaskWriter delta = deltaWriter();
+    long dataRows = 0;
+    long dataBytes = 0;
+    long eqFiles = 0;
+    long eqRows = 0;
+    long posFiles = 0;
+    long posRows = 0;
+    for (DataFile file : result.dataFiles()) {
+      dataRows += file.recordCount();
+      dataBytes += file.fileSizeInBytes();
+    }
+    for (DeleteFile file : result.deleteFiles()) {
+      if (file.content() == FileContent.EQUALITY_DELETES) {
+        eqFiles++;
+        eqRows += file.recordCount();
+      } else {
+        posFiles++;
+        posRows += file.recordCount();
+      }
+    }
+    LOG.info(
+        "Closed writer for table {} on {} in {} ms: {} partition(s) on {} thread(s), {} data file(s) {} rows {} bytes, {} equality-delete file(s) {} rows, {} position-delete file(s) {} rows, inserts/updates/deletes {}",
+        tableReference.identifier(),
+        reason,
+        closeMs,
+        delta == null ? null : delta.closedPartitions(),
+        delta == null ? null : delta.closeThreadsUsed(),
+        result.dataFiles().length,
+        dataRows,
+        dataBytes,
+        eqFiles,
+        eqRows,
+        posFiles,
+        posRows,
+        delta == null ? null : delta.operationCounts());
   }
 }

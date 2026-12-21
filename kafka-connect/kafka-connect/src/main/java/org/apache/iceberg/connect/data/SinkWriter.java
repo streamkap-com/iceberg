@@ -18,6 +18,7 @@
  */
 package org.apache.iceberg.connect.data;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -30,27 +31,46 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.connect.IcebergSinkConfig;
+import org.apache.iceberg.connect.streamkap.LogEvery;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.sink.SinkRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.event.Level;
 
 public class SinkWriter {
+  private static final Logger LOG = LoggerFactory.getLogger(SinkWriter.class);
+  // per record: every unrouted record at TRACE, else a periodic INFO count
+  private static final LogEvery UNROUTED_LOG =
+      new LogEvery(LOG, Level.TRACE, Level.INFO, Duration.ofMinutes(1));
+
   private final IcebergSinkConfig config;
   private final IcebergWriterFactory writerFactory;
   private final Map<String, RecordWriter> writers;
   private final Map<TopicPartition, Offset> sourceOffsets;
+  private final TaskStats stats;
   private Pattern routePattern;
 
   public SinkWriter(Catalog catalog, IcebergSinkConfig config) {
     this.config = config;
-    this.writerFactory = new IcebergWriterFactory(catalog, config);
+    this.stats = TaskStats.create(config);
+    this.writerFactory = new IcebergWriterFactory(catalog, config, stats);
     this.writers = Maps.newHashMap();
     this.sourceOffsets = Maps.newHashMap();
   }
 
   public void close() {
     writers.values().forEach(RecordWriter::close);
+    stats.write().flush();
+    // files closed on revoke or stop, never answered in a commit
+    stats.close().flush();
+  }
+
+  /** This task's stats lines. */
+  public TaskStats stats() {
+    return stats;
   }
 
   public SinkWriterResult completeWrite() {
@@ -62,12 +82,26 @@ public class SinkWriter {
 
     writers.clear();
     sourceOffsets.clear();
+    stats.writersClosed();
 
     return new SinkWriterResult(writerResults, offsets);
   }
 
   public void save(Collection<SinkRecord> sinkRecords) {
+    if (!stats.isEnabled()) {
+      sinkRecords.forEach(this::save);
+      return;
+    }
+    int writersBefore = writers.size();
+    long start = System.nanoTime();
     sinkRecords.forEach(this::save);
+    long putNanos = System.nanoTime() - start;
+    int openPartitions = 0;
+    for (RecordWriter writer : writers.values()) {
+      openPartitions += writer.openPartitions();
+    }
+    stats.write().count(TaskStats.WRITERS_OPENED, Math.max(0, writers.size() - writersBefore));
+    stats.endBatch(sinkRecords.size(), putNanos, writers.size(), openPartitions);
   }
 
   private void save(SinkRecord record) {
@@ -102,16 +136,18 @@ public class SinkWriter {
 
     } else {
       String routeValue = extractRouteValue(record, routeField);
+      boolean routed = false;
       if (routeValue != null) {
-        config
-            .tables()
-            .forEach(
-                tableName -> {
-                  Pattern regex = config.tableConfig(tableName).routeRegex();
-                  if (regex != null && regex.matcher(routeValue).matches()) {
-                    writerForTable(tableName, record, false).write(record);
-                  }
-                });
+        for (String tableName : config.tables()) {
+          Pattern regex = config.tableConfig(tableName).routeRegex();
+          if (regex != null && regex.matcher(routeValue).matches()) {
+            writerForTable(tableName, record, false).write(record);
+            routed = true;
+          }
+        }
+      }
+      if (!routed) {
+        logUnrouted(record, routeValue);
       }
     }
   }
@@ -124,6 +160,19 @@ public class SinkWriter {
     if (routeValue != null) {
       String tableName = routeValue.toLowerCase(Locale.ROOT);
       writerForTable(tableName, record, true).write(record);
+    } else {
+      logUnrouted(record, null);
+    }
+  }
+
+  private static void logUnrouted(SinkRecord record, String routeValue) {
+    if (UNROUTED_LOG.ready()) {
+      UNROUTED_LOG.log(
+          "Skipped record matching no table, topic {} partition {} offset {}, route value {}",
+          record.topic(),
+          record.kafkaPartition(),
+          record.kafkaOffset(),
+          routeValue);
     }
   }
 

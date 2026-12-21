@@ -18,23 +18,32 @@
  */
 package org.apache.iceberg.connect.channel;
 
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 class CoordinatorThread extends Thread {
   private static final Logger LOG = LoggerFactory.getLogger(CoordinatorThread.class);
   private static final String THREAD_NAME = "iceberg-coord";
 
   private final Coordinator coordinator;
+  // the creating task thread's MDC (Connect's [connector|task] context), so coordinator lines
+  // carry it too
+  private final Map<String, String> mdc;
   private volatile boolean terminated;
 
   CoordinatorThread(Coordinator coordinator) {
     super(THREAD_NAME);
     this.coordinator = coordinator;
+    this.mdc = MDC.getCopyOfContextMap();
   }
 
   @Override
   public void run() {
+    if (mdc != null) {
+      MDC.setContextMap(mdc);
+    }
     try {
       coordinator.start();
     } catch (Exception e) {

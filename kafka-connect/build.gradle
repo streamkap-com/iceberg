@@ -54,6 +54,13 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect') {
     compileOnly libs.kafka.connect.json
 
     testImplementation libs.hadoop3.client
+    // perf harness PERF_CATALOG=lakehouse: REST catalog with Google auth + GCSFileIO
+    testRuntimeOnly project(':iceberg-gcp')
+    testRuntimeOnly platform(libs.google.libraries.bom)
+    testRuntimeOnly 'com.google.cloud:google-cloud-storage'
+    testRuntimeOnly libs.gcs.analytics.core
+    // TestEqualityDeleteResolverGcs keeps the catalog pointer in an in-memory SQLite JDBC catalog
+    testRuntimeOnly libs.sqlite.jdbc
     testRuntimeOnly project(':iceberg-parquet')
     testRuntimeOnly project(':iceberg-orc')
   }
@@ -139,6 +146,8 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
     implementation 'com.google.cloud:google-cloud-storage'
     implementation 'com.google.cloud:google-cloud-bigquery'
     implementation 'com.google.cloud:google-cloud-core'
+    // GCSFileIO reads and writes through the GCS analytics-core client; iceberg-gcp only has it compileOnly
+    implementation libs.gcs.analytics.core
 
     implementation project(':iceberg-azure')
     implementation platform(libs.azuresdk.bom)
@@ -187,13 +196,36 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
     integrationImplementation libs.httpcomponents.httpclient5
     integrationImplementation libs.awaitility
     integrationImplementation libs.analyticsaccelerator.s3
+    // Streamkap: org.apache.iceberg.connect.streamkap ITs read rows back with deletes applied
+    integrationImplementation project(':iceberg-data')
+    // Streamkap: TestStreamkapWriterCloseLatency reads commit timings from the control topic events
+    integrationImplementation project(':iceberg-kafka-connect:iceberg-kafka-connect-events')
+    integrationRuntimeOnly project(':iceberg-parquet')
+    integrationRuntimeOnly libs.hadoop3.client
   }
 
   task integrationTest(type: Test) {
-    useJUnitPlatform()
+    useJUnitPlatform {
+      // Streamkap: ITs against real Google Cloud Storage run only in gcsIntegrationTest
+      excludeTags 'gcs'
+    }
     testClassesDirs = sourceSets.integration.output.classesDirs
     classpath = sourceSets.integration.runtimeClasspath
     jvmArgs += project.property('extraJvmArgs')
+  }
+
+  // Streamkap: ITs tagged "gcs" write to a real GCS bucket; run explicitly, allowed to fail, never
+  // part of check. Without the ICEBERG_GCS_IT* environment the tests skip.
+  task gcsIntegrationTest(type: Test) {
+    useJUnitPlatform {
+      includeTags 'gcs'
+    }
+    testClassesDirs = sourceSets.integration.output.classesDirs
+    classpath = sourceSets.integration.runtimeClasspath
+    jvmArgs += project.property('extraJvmArgs')
+    maxHeapSize = "2g"
+    // a measurement: rerun on every invocation, the env knobs are not task inputs
+    outputs.upToDateWhen { false }
   }
 
   processResources {
@@ -251,6 +283,9 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
   installHiveDist.dependsOn processResources
 
   integrationTest.dependsOn installDist
+  // Streamkap: the ITs run the hive distribution, the one the connector image ships
+  integrationTest.dependsOn installHiveDist
+  gcsIntegrationTest.dependsOn installDist, installHiveDist
   check.dependsOn integrationTest
 
   assemble.dependsOn distZip, hiveDistZip

@@ -412,6 +412,138 @@ public class TestRecordConverter {
     }
   }
 
+  // nested struct reuses the top-level name "ii" with a different type, so a lookup that ignores
+  // which struct it is resolving in would return the wrong field
+  private static final org.apache.iceberg.Schema CASE_SCHEMA =
+      new org.apache.iceberg.Schema(
+          NestedField.required(1, "ii", IntegerType.get()),
+          NestedField.optional(2, "CamelCol", StringType.get()),
+          NestedField.optional(
+              3,
+              "st",
+              StructType.of(
+                  NestedField.optional(4, "ii", StringType.get()),
+                  NestedField.optional(5, "Inner_Val", LongType.get()))));
+
+  private static final Schema CONNECT_CASE_INNER_SCHEMA =
+      SchemaBuilder.struct()
+          .field("II", Schema.OPTIONAL_STRING_SCHEMA)
+          .field("INNER_VAL", Schema.OPTIONAL_INT64_SCHEMA)
+          .optional()
+          .build();
+
+  private static final Schema CONNECT_CASE_SCHEMA =
+      SchemaBuilder.struct()
+          .field("Ii", Schema.INT32_SCHEMA)
+          .field("camelcol", Schema.OPTIONAL_STRING_SCHEMA)
+          .field("ST", CONNECT_CASE_INNER_SCHEMA)
+          .build();
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testCaseSensitivityMixedCaseNestedRepeated(boolean caseInsensitive) {
+    Table table = mock(Table.class);
+    when(table.schema()).thenReturn(CASE_SCHEMA);
+    when(config.schemaCaseInsensitive()).thenReturn(caseInsensitive);
+
+    RecordConverter converter = new RecordConverter(table, config);
+
+    // repeated converts on one converter instance, alternating Map and Struct records
+    for (int i = 0; i < 3; i++) {
+      Map<String, Object> mapData =
+          ImmutableMap.of(
+              "Ii",
+              10 + i,
+              "camelcol",
+              "m" + i,
+              "ST",
+              ImmutableMap.of("II", "n" + i, "INNER_VAL", (long) i));
+      Record mapRecord = converter.convert(mapData);
+
+      Struct structData =
+          new Struct(CONNECT_CASE_SCHEMA)
+              .put("Ii", 20 + i)
+              .put("camelcol", "s" + i)
+              .put(
+                  "ST",
+                  new Struct(CONNECT_CASE_INNER_SCHEMA)
+                      .put("II", "t" + i)
+                      .put("INNER_VAL", 100L + i));
+      Record structRecord = converter.convert(structData);
+
+      if (caseInsensitive) {
+        assertThat(mapRecord.getField("ii")).isEqualTo(10 + i);
+        assertThat(mapRecord.getField("CamelCol")).isEqualTo("m" + i);
+        Record mapNested = (Record) mapRecord.getField("st");
+        assertThat(mapNested.getField("ii")).isEqualTo("n" + i);
+        assertThat(mapNested.getField("Inner_Val")).isEqualTo((long) i);
+
+        assertThat(structRecord.getField("ii")).isEqualTo(20 + i);
+        assertThat(structRecord.getField("CamelCol")).isEqualTo("s" + i);
+        Record structNested = (Record) structRecord.getField("st");
+        assertThat(structNested.getField("ii")).isEqualTo("t" + i);
+        assertThat(structNested.getField("Inner_Val")).isEqualTo(100L + i);
+      } else {
+        assertThat(mapRecord.getField("ii")).isNull();
+        assertThat(mapRecord.getField("CamelCol")).isNull();
+        assertThat(mapRecord.getField("st")).isNull();
+        assertThat(structRecord.getField("ii")).isNull();
+        assertThat(structRecord.getField("CamelCol")).isNull();
+        assertThat(structRecord.getField("st")).isNull();
+      }
+
+      // exact-case names resolve in both modes
+      Record exact = converter.convert(ImmutableMap.of("ii", 30 + i, "CamelCol", "e" + i));
+      assertThat(exact.getField("ii")).isEqualTo(30 + i);
+      assertThat(exact.getField("CamelCol")).isEqualTo("e" + i);
+    }
+  }
+
+  @Test
+  public void testCaseInsensitiveUnknownFieldStillEvolvesSchema() {
+    Table table = mock(Table.class);
+    when(table.schema()).thenReturn(SIMPLE_SCHEMA);
+    when(config.schemaCaseInsensitive()).thenReturn(true);
+
+    RecordConverter converter = new RecordConverter(table, config);
+
+    // a miss must not be remembered: every convert of an unknown name reports the add
+    for (String newCol : ImmutableList.of("NewCol", "NEWCOL", "NewCol")) {
+      SchemaUpdate.Consumer mapConsumer = new SchemaUpdate.Consumer();
+      Record mapRecord = converter.convert(ImmutableMap.of("II", 1, newCol, "x"), mapConsumer);
+      assertThat(mapRecord.getField("ii")).isEqualTo(1);
+      assertThat(mapConsumer.addColumns()).hasSize(1);
+      assertThat(mapConsumer.addColumns().iterator().next().name()).isEqualTo(newCol);
+
+      Schema connectSchema =
+          SchemaBuilder.struct()
+              .field("II", Schema.INT32_SCHEMA)
+              .field(newCol, Schema.OPTIONAL_STRING_SCHEMA)
+              .build();
+      SchemaUpdate.Consumer structConsumer = new SchemaUpdate.Consumer();
+      Record structRecord =
+          converter.convert(
+              new Struct(connectSchema).put("II", 2).put(newCol, "y"), structConsumer);
+      assertThat(structRecord.getField("ii")).isEqualTo(2);
+      assertThat(structConsumer.addColumns()).hasSize(1);
+      assertThat(structConsumer.addColumns().iterator().next().name()).isEqualTo(newCol);
+    }
+
+    // after the column is added, a rebuilt converter resolves any case variant of it
+    Table evolved = mock(Table.class);
+    when(evolved.schema())
+        .thenReturn(
+            new org.apache.iceberg.Schema(
+                NestedField.required(1, "ii", IntegerType.get()),
+                NestedField.required(2, "st", StringType.get()),
+                NestedField.optional(3, "NewCol", StringType.get())));
+    RecordConverter evolvedConverter = new RecordConverter(evolved, config);
+    SchemaUpdate.Consumer consumer = new SchemaUpdate.Consumer();
+    Record record = evolvedConverter.convert(ImmutableMap.of("II", 3, "NEWCOL", "z"), consumer);
+    assertThat(consumer.empty()).isTrue();
+    assertThat(record.getField("NewCol")).isEqualTo("z");
+  }
+
   @Test
   public void testIntConversion() {
     Table table = mock(Table.class);

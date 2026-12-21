@@ -105,6 +105,16 @@ class RecordUtils {
       TableReference tableReference,
       IcebergSinkConfig config,
       List<String> keyFieldNames) {
+    return createTableWriter(table, tableReference, config, keyFieldNames, TaskStats.DISABLED);
+  }
+
+  /** As above; with stats enabled every file close is timed into the task's close stats. */
+  static TaskWriter<Record> createTableWriter(
+      Table table,
+      TableReference tableReference,
+      IcebergSinkConfig config,
+      List<String> keyFieldNames,
+      TaskStats stats) {
     Map<String, String> tableProps = Maps.newHashMap(table.properties());
     tableProps.putAll(config.writeProps());
 
@@ -156,6 +166,7 @@ class RecordUtils {
     boolean upsertMode = config.upsertModeEnabled();
     boolean hardDelete = config.hardDeleteEnabled();
     String hardDeleteField = config.hardDeleteField();
+    boolean keyOnlyDeletes = config.upsertKeyOnlyDeletes();
     boolean isDeltaMode = cdcField != null || upsertMode || hardDelete;
 
     FileWriterFactory<Record> writerFactory;
@@ -174,15 +185,17 @@ class RecordUtils {
               .equalityFieldIds(Ints.toArray(identifierFieldIds))
               .deleteFileFormat(format)
               .writerProperties(tableProps);
-      if (isDeltaMode) {
+      if (isDeltaMode && !keyOnlyDeletes) {
         // Delta writers pass the full row to delete(), so the eq delete schema must match
         builder.equalityDeleteRowSchema(table.schema());
       } else {
+        // key-only deletes pass the row's key projection to deleteKey()
         builder.equalityDeleteRowSchema(
             TypeUtil.select(table.schema(), Sets.newHashSet(identifierFieldIds)));
       }
       writerFactory = builder.build();
     }
+    writerFactory = stats.timed(writerFactory);
 
     // (partition ID + task ID + operation ID) must be unique
     OutputFileFactory fileFactory =
@@ -208,7 +221,8 @@ class RecordUtils {
                 identifierFieldIds,
                 upsertMode,
                 hardDelete,
-                hardDeleteField);
+                hardDeleteField,
+                keyOnlyDeletes);
       } else {
         writer =
             new PartitionedDeltaWriter(
@@ -222,7 +236,9 @@ class RecordUtils {
                 identifierFieldIds,
                 upsertMode,
                 hardDelete,
-                hardDeleteField);
+                hardDeleteField,
+                keyOnlyDeletes,
+                config.writerCloseThreads());
       }
     } else if (table.spec().isUnpartitioned()) {
       writer =

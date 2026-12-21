@@ -18,27 +18,32 @@
  */
 package org.apache.iceberg.connect.channel;
 
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.connect.Committer;
 import org.apache.iceberg.connect.IcebergSinkConfig;
 import org.apache.iceberg.connect.data.SinkWriter;
+import org.apache.iceberg.connect.streamkap.LogEvery;
 import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTesting;
 import org.apache.kafka.clients.admin.Admin;
-import org.apache.kafka.clients.admin.ConsumerGroupDescription;
 import org.apache.kafka.clients.admin.MemberDescription;
 import org.apache.kafka.common.TopicPartition;
-import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.apache.kafka.connect.sink.SinkTaskContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.event.Level;
 
 public class CommitterImpl implements Committer {
 
   private static final Logger LOG = LoggerFactory.getLogger(CommitterImpl.class);
+  // put() runs every poll: an idle task logs that it can't answer START_COMMIT once per window
+  private static final LogEvery NO_WORKER_LOG =
+      new LogEvery(LOG, Level.DEBUG, Level.INFO, Duration.ofMinutes(5));
 
   private CoordinatorThread coordinatorThread;
   private Worker worker;
@@ -73,14 +78,17 @@ public class CommitterImpl implements Committer {
     }
   }
 
+  // mid-rebalance the group can describe members without assignments; wait this long for them
+  private static final int DESCRIBE_ATTEMPTS = 10;
+  private static final long DESCRIBE_BACKOFF_MS = 1000;
+
   @VisibleForTesting
   boolean hasLeaderPartition(Collection<TopicPartition> currentAssignedPartitions) {
-    ConsumerGroupDescription groupDesc;
+    Collection<MemberDescription> members;
     try (Admin admin = clientFactory.createAdmin()) {
-      groupDesc = KafkaUtils.consumerGroupDescription(config.connectGroupId(), admin);
+      members = describeMembersWithAssignments(admin);
     }
 
-    Collection<MemberDescription> members = groupDesc.members();
     if (containsFirstPartition(members, currentAssignedPartitions)) {
       membersWhenWorkerIsCoordinator = members;
       return true;
@@ -89,19 +97,43 @@ public class CommitterImpl implements Committer {
     return false;
   }
 
+  /**
+   * The group's members, re-described for up to {@code DESCRIBE_ATTEMPTS} seconds while none has an
+   * assignment yet (a rebalance in progress). Still none: not the leader this time, logged; the
+   * next assignment checks again.
+   */
+  private Collection<MemberDescription> describeMembersWithAssignments(Admin admin) {
+    Collection<MemberDescription> members = List.of();
+    for (int attempt = 1; attempt <= DESCRIBE_ATTEMPTS; attempt++) {
+      members = KafkaUtils.consumerGroupDescription(config.connectGroupId(), admin).members();
+      if (members.stream().anyMatch(m -> !m.assignment().topicPartitions().isEmpty())) {
+        return members;
+      }
+      try {
+        Thread.sleep(DESCRIBE_BACKOFF_MS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+    }
+    LOG.warn(
+        "Consumer group {} still describes no partition assignments after {} attempts (rebalance in progress), this task is not the coordinator until its next assignment",
+        config.connectGroupId(),
+        DESCRIBE_ATTEMPTS);
+    return members;
+  }
+
   @VisibleForTesting
   boolean containsFirstPartition(
       Collection<MemberDescription> members, Collection<TopicPartition> partitions) {
     // there should only be one task assigned partition 0 of the first topic,
     // so elect that one the leader
-    TopicPartition firstTopicPartition =
-        members.stream()
-            .flatMap(member -> member.assignment().topicPartitions().stream())
-            .min(new TopicPartitionComparator())
-            .orElseThrow(
-                () -> new ConnectException("No partitions assigned, cannot determine leader"));
-
-    return partitions.contains(firstTopicPartition);
+    // no assignments described (rebalance in progress): not the leader, instead of killing the task
+    return members.stream()
+        .flatMap(member -> member.assignment().topicPartitions().stream())
+        .min(new TopicPartitionComparator())
+        .map(partitions::contains)
+        .orElse(false);
   }
 
   @Override
@@ -121,6 +153,13 @@ public class CommitterImpl implements Committer {
       SinkTaskContext sinkTaskContext,
       Collection<TopicPartition> addedPartitions) {
     initialize(icebergCatalog, icebergSinkConfig, sinkTaskContext);
+    LOG.info(
+        "Task {}-{} assigned {} partition(s) {}, worker started: {}",
+        config.connectorName(),
+        config.taskId(),
+        addedPartitions.size(),
+        addedPartitions,
+        worker != null);
     if (hasLeaderPartition(addedPartitions)) {
       LOG.info("Committer received leader partition. Starting Coordinator.");
       startCoordinator();
@@ -137,7 +176,18 @@ public class CommitterImpl implements Committer {
   @Override
   public void close(Collection<TopicPartition> closedPartitions) {
     // Always try to stop the worker to avoid duplicates.
+    boolean hadWorker = worker != null;
+    long stopStart = System.nanoTime();
     stopWorker();
+    if (hadWorker) {
+      // stopping closes every open file (uploads it) and drops it uncommitted; the cycle replays
+      LOG.info(
+          "Task {}-{} closing {} partition(s): worker stopped in {} ms, its uncommitted files are discarded",
+          config == null ? null : config.connectorName(),
+          config == null ? null : config.taskId(),
+          closedPartitions.size(),
+          (System.nanoTime() - stopStart) / 1_000_000);
+    }
 
     // Defensive: close called without prior initialization (should not happen).
     if (!isInitialized.get()) {
@@ -174,6 +224,12 @@ public class CommitterImpl implements Committer {
     if (sinkRecords != null && !sinkRecords.isEmpty()) {
       startWorker();
       worker.save(sinkRecords);
+    } else if (worker == null && NO_WORKER_LOG.ready()) {
+      NO_WORKER_LOG.log(
+          "idle-task-commit-stall: task {}-{} has had no records since its partitions were assigned, so it has no worker and cannot answer START_COMMIT; each commit waits commit.timeout-ms {} and then commits partially",
+          config == null ? null : config.connectorName(),
+          config == null ? null : config.taskId(),
+          config == null ? null : config.commitTimeoutMs());
     }
     processControlEvents();
   }
