@@ -26,10 +26,14 @@ import static org.mockito.Mockito.when;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DataOperations;
@@ -49,10 +53,15 @@ import org.apache.iceberg.connect.events.PayloadType;
 import org.apache.iceberg.connect.events.StartCommit;
 import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.connect.events.TopicPartitionOffset;
+import org.apache.iceberg.connect.streamkap.ProgressTicker;
+import org.apache.iceberg.connect.streamkap.TestProgressTicker;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.types.Types.StructType;
+import org.apache.kafka.clients.admin.MemberAssignment;
+import org.apache.kafka.clients.admin.MemberDescription;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.sink.SinkTaskContext;
@@ -218,6 +227,72 @@ public class TestCoordinator extends ChannelTestBase {
     assertThat(table.currentSnapshot().snapshotId()).isEqualTo(head);
     assertThat(expiryLoads.get()).isEqualTo(1);
     coordinator.terminate();
+  }
+
+  @Test
+  public void testHeartbeatWhileIdleAndWhileWaitingForAnswers() throws Exception {
+    when(config.statsLogIntervalMs()).thenReturn(20L);
+    when(config.commitIntervalMs()).thenReturn(Integer.MAX_VALUE);
+    when(config.commitTimeoutMs()).thenReturn(Integer.MAX_VALUE);
+    MemberDescription member =
+        new MemberDescription(
+            "m1",
+            Optional.empty(),
+            "client-a",
+            "host",
+            new MemberAssignment(
+                ImmutableSet.of(
+                    new TopicPartition(SRC_TOPIC_NAME, 0), new TopicPartition(SRC_TOPIC_NAME, 1))));
+    List<String> lines = new CopyOnWriteArrayList<>();
+    Consumer<String> listener = lines::add;
+    ProgressTicker.addListener(listener);
+    Coordinator coordinator =
+        new Coordinator(
+            catalog, config, ImmutableList.of(member), clientFactory, mock(SinkTaskContext.class));
+    try {
+      coordinator.start();
+      initConsumer();
+
+      // idle: no commit yet, the line still comes every interval
+      String idle = awaitLine(lines, line -> line.startsWith("Coordinator state: phase=idle "));
+      assertThat(idle)
+          .contains("phase_elapsed_ms=", "commit_id=null", "answers=0/2")
+          .contains("buffered_data_written=0", "ms_to_timeout=-1", "ms_to_next_commit=")
+          .contains("last_commit_end_ago_ms=-1", "tables={}")
+          .contains("heap_used_mb=", "heap_max_mb=", "old_gen_used_mb=", "old_gen_after_gc_mb=")
+          .contains("gc_young_count=", "gc_young_ms=", "gc_old_count=", "gc_old_ms=")
+          .contains(" window_ms=", "catalog_load_table_calls=0", "table_commit_calls=0")
+          .contains("resolve_calls=0", "fast_forward_calls=0")
+          .doesNotContain("missing=");
+
+      // START_COMMIT sent, no member answered
+      when(config.commitIntervalMs()).thenReturn(0);
+      coordinator.process();
+      String waiting =
+          awaitLine(lines, line -> line.startsWith("Coordinator state: phase=waiting_answers "));
+      assertThat(waiting)
+          .doesNotContain("commit_id=null")
+          .contains("answers=0/2", "missing={client-a=[src-topic-0,src-topic-1]}")
+          .contains("buffered_data_written=0", "ms_to_timeout=", "last_commit_end_ago_ms=-1");
+    } finally {
+      coordinator.terminate();
+      ProgressTicker.removeListener(listener);
+    }
+    TestProgressTicker.awaitNoTickerThreads();
+  }
+
+  private static String awaitLine(List<String> lines, Predicate<String> match)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + 10_000_000_000L;
+    while (System.nanoTime() < deadline) {
+      for (String line : lines) {
+        if (match.test(line)) {
+          return line;
+        }
+      }
+      Thread.sleep(5);
+    }
+    throw new AssertionError("No matching heartbeat line in " + lines);
   }
 
   /** One START_COMMIT, DATA_WRITTEN, DATA_COMPLETE cycle; records start at the given offset. */

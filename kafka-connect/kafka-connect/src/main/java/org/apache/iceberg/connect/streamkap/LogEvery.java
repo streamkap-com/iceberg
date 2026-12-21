@@ -245,6 +245,19 @@ public final class LogEvery {
   }
 
   /**
+   * A window that never logs by itself: a {@link ProgressTicker} closes it with {@link
+   * Stats#drain()} once per tick and appends its fields to the progress line. {@code intervalMs <=
+   * 0} returns the inert instance, so the hot path records nothing when progress lines are off.
+   */
+  public static Stats window(long intervalMs) {
+    return window(intervalMs, System::currentTimeMillis);
+  }
+
+  static Stats window(long intervalMs, LongSupplier millisClock) {
+    return intervalMs <= 0 ? Stats.DISABLED : new Stats(null, "", Long.MAX_VALUE, millisClock);
+  }
+
+  /**
    * Streamkap (ported from the Debezium fork's STR-5222 LogEvery): callers record durations ({@link
    * #time}), counts ({@link #count}) and gauges ({@link #gauge}) on every call; at most once per
    * interval, the record that closes the window logs ONE INFO line with what accumulated since the
@@ -275,12 +288,15 @@ public final class LogEvery {
     private final Map<String, long[]> gauges = new LinkedHashMap<>();
     private long windowStartMs;
     private boolean empty = true;
+    // the previous drain(): an interval window spans drain to drain, recorded into or not
+    private long lastDrainMs;
 
     private Stats(Logger logger, String prefix, long intervalMs, LongSupplier clock) {
       this.logger = logger;
       this.prefix = prefix;
       this.intervalMs = intervalMs;
       this.clock = clock;
+      this.lastDrainMs = clock.getAsLong();
     }
 
     /** The inert instance: records are dropped and nothing is ever logged. */
@@ -387,6 +403,23 @@ public final class LogEvery {
       }
       log(line);
       return line;
+    }
+
+    /**
+     * Closes the window now and returns its fields without logging them: {@code " window_ms=<ms
+     * since the previous drain>"}, then every timer, counter and gauge, declared ones at zero when
+     * idle. "" for the inert instance.
+     */
+    public String drain() {
+      if (!isEnabled()) {
+        return "";
+      }
+      synchronized (this) {
+        long now = clock.getAsLong();
+        windowStartMs = lastDrainMs;
+        lastDrainMs = now;
+        return closeWindow(now).substring(prefix.length());
+      }
     }
 
     private long startIfEmpty() {

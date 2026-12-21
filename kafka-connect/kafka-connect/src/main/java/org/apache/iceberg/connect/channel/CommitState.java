@@ -41,8 +41,9 @@ class CommitState {
 
   private final List<Envelope> commitBuffer = Lists.newArrayList();
   private final List<DataComplete> readyBuffer = Lists.newArrayList();
-  private long startTime;
-  private UUID currentCommitId;
+  // volatile: the coordinator heartbeat reads them from its ticker thread
+  private volatile long startTime;
+  private volatile UUID currentCommitId;
   private final IcebergSinkConfig config;
 
   CommitState(IcebergSinkConfig config) {
@@ -88,6 +89,16 @@ class CommitState {
   /** Milliseconds since the current commit started (since startup before the first). */
   long elapsedMs() {
     return System.currentTimeMillis() - startTime;
+  }
+
+  /** Milliseconds until the current commit times out; negative once overdue. */
+  long msToTimeout() {
+    return config.commitTimeoutMs() - elapsedMs();
+  }
+
+  /** Milliseconds until the commit interval after the last commit start elapses; negative: due. */
+  long msToNextCommit() {
+    return startTime == 0 ? 0 : config.commitIntervalMs() - elapsedMs();
   }
 
   /** DATA_WRITTEN events buffered for the next table commits. */

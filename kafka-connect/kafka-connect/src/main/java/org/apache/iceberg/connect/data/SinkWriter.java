@@ -32,6 +32,7 @@ import java.util.stream.Collectors;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.connect.IcebergSinkConfig;
 import org.apache.iceberg.connect.streamkap.LogEvery;
+import org.apache.iceberg.connect.streamkap.ProgressTicker;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.kafka.common.TopicPartition;
@@ -62,7 +63,20 @@ public class SinkWriter {
   }
 
   public void close() {
-    writers.values().forEach(RecordWriter::close);
+    close("stop");
+  }
+
+  /** Closes every writer on revoke or stop; {@code reason} names it in the progress line. */
+  public void close(String reason) {
+    try (ProgressTicker ticker = closeProgress(reason)) {
+      writers
+          .values()
+          .forEach(
+              writer -> {
+                writer.close();
+                stats.tableWriterClosed();
+              });
+    }
     stats.write().flush();
     // files closed on revoke or stop, never answered in a commit
     stats.close().flush();
@@ -74,10 +88,18 @@ public class SinkWriter {
   }
 
   public SinkWriterResult completeWrite() {
-    List<IcebergWriterResult> writerResults =
-        writers.values().stream()
-            .flatMap(writer -> writer.complete().stream())
-            .collect(Collectors.toList());
+    List<IcebergWriterResult> writerResults;
+    try (ProgressTicker ticker = closeProgress("commit")) {
+      writerResults =
+          writers.values().stream()
+              .flatMap(
+                  writer -> {
+                    List<IcebergWriterResult> results = writer.complete();
+                    stats.tableWriterClosed();
+                    return results.stream();
+                  })
+              .collect(Collectors.toList());
+    }
     Map<TopicPartition, Offset> offsets = Maps.newHashMap(sourceOffsets);
 
     writers.clear();
@@ -85,6 +107,14 @@ public class SinkWriter {
     stats.writersClosed();
 
     return new SinkWriterResult(writerResults, offsets);
+  }
+
+  private ProgressTicker closeProgress(String reason) {
+    int partitions = 0;
+    for (RecordWriter writer : writers.values()) {
+      partitions += writer.openPartitions();
+    }
+    return stats.closeProgress(reason, writers.size(), partitions);
   }
 
   public void save(Collection<SinkRecord> sinkRecords) {

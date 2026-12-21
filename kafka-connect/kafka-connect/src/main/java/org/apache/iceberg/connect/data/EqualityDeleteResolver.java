@@ -30,6 +30,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import org.apache.iceberg.ContentFile;
@@ -50,6 +51,7 @@ import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.connect.streamkap.LogEvery;
+import org.apache.iceberg.connect.streamkap.ProgressTicker;
 import org.apache.iceberg.data.GenericFileWriterFactory;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.deletes.PositionDelete;
@@ -57,6 +59,7 @@ import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.OutputFileFactory;
+import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTesting;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
@@ -88,6 +91,9 @@ public class EqualityDeleteResolver {
 
   private final int threads;
   private final KeyColumnCache keyCache;
+  private final long progressIntervalMs;
+  // tests: runs before each target file, to slow a resolve down on purpose
+  private volatile Runnable targetFileHook;
 
   public EqualityDeleteResolver(int threads) {
     this(threads, DEFAULT_KEY_CACHE_BYTES);
@@ -98,12 +104,21 @@ public class EqualityDeleteResolver {
    *     change, so a later resolve reads only new files); 0 disables
    */
   public EqualityDeleteResolver(int threads, long keyCacheBytes) {
+    this(threads, keyCacheBytes, 0);
+  }
+
+  /**
+   * @param progressIntervalMs while a resolve runs, log a progress line (phase, files done, rows,
+   *     rate, ETA) and the per-file timings of the last interval every this many ms; 0 disables
+   */
+  public EqualityDeleteResolver(int threads, long keyCacheBytes, long progressIntervalMs) {
     Preconditions.checkArgument(
         threads >= 1, "Invalid resolver threads: %s (must be >= 1)", threads);
     Preconditions.checkArgument(
         keyCacheBytes >= 0, "Invalid resolver key cache bytes: %s (must be >= 0)", keyCacheBytes);
     this.threads = threads;
     this.keyCache = new KeyColumnCache(keyCacheBytes);
+    this.progressIntervalMs = Math.max(0, progressIntervalMs);
   }
 
   public Result resolve(Table table, String branch) {
@@ -113,9 +128,20 @@ public class EqualityDeleteResolver {
     if (head == null) {
       return Result.EMPTY;
     }
-    long start = System.nanoTime();
-    RunStats run = new RunStats(table.name(), ref);
+    RunStats run = new RunStats(table.name(), ref, progressIntervalMs, threads);
+    try (ProgressTicker ticker =
+        ProgressTicker.start(LOG, "resolve", progressIntervalMs, run::progressLine, run.interval)) {
+      return resolve(table, branch, ref, head, run);
+    }
+  }
 
+  @VisibleForTesting
+  void setTargetFileHook(Runnable hook) {
+    this.targetFileHook = hook;
+  }
+
+  private Result resolve(Table table, String branch, String ref, Snapshot head, RunStats run) {
+    long start = System.nanoTime();
     List<DeleteFile> equalityDeletes = liveEqualityDeletes(table, head, run);
     if (equalityDeletes.isEmpty()) {
       return Result.EMPTY;
@@ -134,6 +160,7 @@ public class EqualityDeleteResolver {
       for (FileScanTask task : tasks) {
         if (task.deletes().stream().anyMatch(d -> d.content() == FileContent.EQUALITY_DELETES)) {
           targets.add(task);
+          run.targetsPlanned.incrementAndGet();
         }
       }
     } catch (IOException e) {
@@ -153,16 +180,24 @@ public class EqualityDeleteResolver {
             .filter(d -> applied.contains(d.location()))
             .collect(Collectors.toList());
     AtomicLong deleteKeys = new AtomicLong();
+    run.deleteFilesTotal = toLoad.size();
+    run.phase("load");
     runParallel(
         toLoad,
         delete -> {
+          run.busyThreads.incrementAndGet();
           long loadStart = System.nanoTime();
-          KeySet keys = loadKeys(table, delete);
-          long nanos = System.nanoTime() - loadStart;
-          run.loadBusyNanos.addAndGet(nanos);
-          run.files.time("delete_file_load", nanos);
-          deleteKeys.addAndGet(keys.size());
-          keysByDeleteFile.put(delete.location(), keys);
+          try {
+            KeySet keys = loadKeys(table, delete);
+            long nanos = System.nanoTime() - loadStart;
+            run.loadBusyNanos.addAndGet(nanos);
+            run.time("delete_file_load", nanos);
+            deleteKeys.addAndGet(keys.size());
+            keysByDeleteFile.put(delete.location(), keys);
+          } finally {
+            run.deleteFilesLoaded.incrementAndGet();
+            run.busyThreads.decrementAndGet();
+          }
         });
     long loaded = System.nanoTime();
     run.loadThreads = threadsFor(toLoad.size());
@@ -191,6 +226,9 @@ public class EqualityDeleteResolver {
             .build();
 
     List<DeleteFile> positionDeletes = Collections.synchronizedList(Lists.newArrayList());
+    run.positionDeletes = positionDeletes;
+    run.targetsTotal = targets.size();
+    run.phase("scan");
     AtomicLong scannedRows = run.scannedRows;
     AtomicLong deletedRows = run.deletedRows;
     AtomicLong skippedFiles = run.skippedFiles;
@@ -199,8 +237,13 @@ public class EqualityDeleteResolver {
       runParallel(
           targets,
           task -> {
+            run.busyThreads.incrementAndGet();
             long taskStart = System.nanoTime();
             try {
+              Runnable hook = targetFileHook;
+              if (hook != null) {
+                hook.run();
+              }
               List<KeySet> keySets =
                   task.deletes().stream()
                       .filter(d -> d.content() == FileContent.EQUALITY_DELETES)
@@ -218,8 +261,18 @@ public class EqualityDeleteResolver {
               if (positions != null) {
                 positionDeletes.add(positions);
               }
+              if (LOG.isDebugEnabled()) {
+                LOG.debug(
+                    "Resolved target file {} of table {}: {} position delete(s) in {} ms",
+                    task.file().location(),
+                    table.name(),
+                    positions == null ? 0 : positions.recordCount(),
+                    (System.nanoTime() - taskStart) / 1_000_000);
+              }
             } finally {
               run.scanBusyNanos.addAndGet(System.nanoTime() - taskStart);
+              run.targetsDone.incrementAndGet();
+              run.busyThreads.decrementAndGet();
             }
           });
     } catch (RuntimeException e) {
@@ -228,6 +281,7 @@ public class EqualityDeleteResolver {
     }
     long scanned = System.nanoTime();
     run.scanThreads = threadsFor(targets.size());
+    run.phase("commit");
 
     RowDelta rowDelta = table.newRowDelta().validateFromSnapshot(head.snapshotId());
     rowDelta.validateDataFilesExist(
@@ -327,7 +381,7 @@ public class EqualityDeleteResolver {
   private static List<DeleteFile> liveEqualityDeletes(Table table, Snapshot head, RunStats run) {
     List<DeleteFile> deletes = Lists.newArrayList();
     for (ManifestFile manifest : head.deleteManifests(table.io())) {
-      run.deleteManifests++;
+      run.deleteManifests.incrementAndGet();
       try (ManifestReader<DeleteFile> reader =
           ManifestFiles.readDeleteManifest(manifest, table.io(), table.specs())) {
         for (DeleteFile delete : reader) {
@@ -411,7 +465,7 @@ public class EqualityDeleteResolver {
       // the first hasNext opens the file and reads the footer
       boolean any = iterator.hasNext();
       long opened = System.nanoTime();
-      run.files.time("open_footer", opened - openStart);
+      run.time("open_footer", opened - openStart);
       while (any) {
         Record row = iterator.next();
         int pos = (int) (long) (Long) row.get(1, Long.class);
@@ -421,7 +475,7 @@ public class EqualityDeleteResolver {
         values[pos] = ((Number) row.get(0)).longValue();
         any = iterator.hasNext();
       }
-      run.files.time("key_column_read", System.nanoTime() - opened);
+      run.time("key_column_read", System.nanoTime() - opened);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
@@ -455,8 +509,8 @@ public class EqualityDeleteResolver {
         }
       }
     } finally {
-      run.files.time("membership_scan", System.nanoTime() - scanStart);
-      run.files.value("file_rows", keys.length);
+      run.time("membership_scan", System.nanoTime() - scanStart);
+      run.value("file_rows", keys.length);
       run.scannedRows.addAndGet(keys.length);
       run.deletedRows.addAndGet(matched);
       closeTimed(writer, run);
@@ -475,7 +529,7 @@ public class EqualityDeleteResolver {
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     } finally {
-      run.files.time("position_delete_close", System.nanoTime() - start);
+      run.time("position_delete_close", System.nanoTime() - start);
     }
   }
 
@@ -500,7 +554,7 @@ public class EqualityDeleteResolver {
       java.util.Iterator<Record> iterator = rows.iterator();
       boolean any = iterator.hasNext();
       opened = System.nanoTime();
-      run.files.time("open_footer", opened - openStart);
+      run.time("open_footer", opened - openStart);
       for (; any; any = iterator.hasNext()) {
         Record row = iterator.next();
         scanned++;
@@ -520,8 +574,8 @@ public class EqualityDeleteResolver {
       throw new UncheckedIOException(e);
     } finally {
       // generic keys: the read and the membership test interleave
-      run.files.time("generic_read_scan", System.nanoTime() - opened);
-      run.files.value("file_rows", scanned);
+      run.time("generic_read_scan", System.nanoTime() - opened);
+      run.value("file_rows", scanned);
       run.scannedRows.addAndGet(scanned);
       run.deletedRows.addAndGet(matched);
       closeTimed(writer, run);
@@ -725,7 +779,27 @@ public class EqualityDeleteResolver {
 
   /** One resolve's counters and per-target-file timings (Streamkap). */
   private static final class RunStats {
+    private final String table;
+    private final String ref;
+    private final int threads;
+    private final long startNanos = System.nanoTime();
     private final LogEvery.Stats files;
+    // the per-file timers of the last progress interval, drained by the progress ticker
+    private final LogEvery.Stats interval;
+    // live progress, written by the resolve and its pool, read by the progress ticker
+    private volatile String phase = "plan";
+    private volatile long phaseStartNanos = startNanos;
+    private final AtomicInteger targetsPlanned = new AtomicInteger();
+    private volatile int deleteFilesTotal;
+    private final AtomicLong deleteFilesLoaded = new AtomicLong();
+    private volatile int targetsTotal;
+    private final AtomicLong targetsDone = new AtomicLong();
+    private final AtomicInteger busyThreads = new AtomicInteger();
+    private volatile List<DeleteFile> positionDeletes = List.of();
+    // ticker thread only: the previous tick, for the interval rate
+    private String lastTickPhase;
+    private long lastTickDone;
+    private long lastTickNanos = startNanos;
     private final AtomicLong scannedRows = new AtomicLong();
     private final AtomicLong deletedRows = new AtomicLong();
     private final AtomicLong skippedFiles = new AtomicLong();
@@ -737,12 +811,24 @@ public class EqualityDeleteResolver {
     private final AtomicLong loadBusyNanos = new AtomicLong();
     private final AtomicLong scanBusyNanos = new AtomicLong();
     private final Map<String, AtomicLong> cacheMisses = new ConcurrentHashMap<>();
-    private int deleteManifests;
+    private final AtomicInteger deleteManifests = new AtomicInteger();
     private int loadThreads = 1;
     private int scanThreads = 1;
     private String keyPath = "none";
 
-    RunStats(String table, String ref) {
+    RunStats(String table, String ref, long progressIntervalMs, int threads) {
+      this.table = table;
+      this.ref = ref;
+      this.threads = threads;
+      this.interval =
+          LogEvery.window(progressIntervalMs)
+              .withTimers(
+                  "open_footer",
+                  "key_column_read",
+                  "membership_scan",
+                  "generic_read_scan",
+                  "position_delete_close",
+                  "delete_file_load");
       // one line per resolve, flushed at its end
       this.files =
           LogEvery.stats(
@@ -762,6 +848,79 @@ public class EqualityDeleteResolver {
       cacheMisses.computeIfAbsent(reason, r -> new AtomicLong()).incrementAndGet();
     }
 
+    void phase(String next) {
+      phaseStartNanos = System.nanoTime();
+      phase = next;
+    }
+
+    /** One per-file duration, into the whole-run line and the progress interval. */
+    void time(String name, long nanos) {
+      files.time(name, nanos);
+      interval.time(name, nanos);
+    }
+
+    void value(String name, long value) {
+      files.value(name, value);
+      interval.value(name, value);
+    }
+
+    /**
+     * The progress line: phase, files done of total, rows, the current phase's file rate over the
+     * interval (delete files while loading, target files while scanning) and the ETA at that rate.
+     */
+    String progressLine() {
+      long now = System.nanoTime();
+      String currentPhase = phase;
+      long loaded = deleteFilesLoaded.get();
+      long done = targetsDone.get();
+      long phaseDone;
+      long phaseTotal;
+      if ("load".equals(currentPhase)) {
+        phaseDone = loaded;
+        phaseTotal = deleteFilesTotal;
+      } else if ("scan".equals(currentPhase)) {
+        phaseDone = done;
+        phaseTotal = targetsTotal;
+      } else {
+        phaseDone = 0;
+        phaseTotal = 0;
+      }
+      long sinceDone = currentPhase.equals(lastTickPhase) ? phaseDone - lastTickDone : phaseDone;
+      double seconds = Math.max(1, now - lastTickNanos) / 1_000_000_000d;
+      double perSecond = phaseTotal == 0 ? 0 : sinceDone / seconds;
+      // nothing finished this interval (slow files): estimate from the phase's average instead
+      double etaRate =
+          perSecond > 0 ? perSecond : phaseDone * 1e9 / Math.max(1, now - phaseStartNanos);
+      long etaMs = etaRate > 0 ? (long) ((phaseTotal - phaseDone) / etaRate * 1000) : -1;
+      lastTickPhase = currentPhase;
+      lastTickDone = phaseDone;
+      lastTickNanos = now;
+      int total = targetsTotal;
+      return String.format(
+          Locale.ROOT,
+          "Resolve progress for table %s branch %s: phase=%s elapsed_ms=%d delete_manifests=%d targets_planned=%d delete_files_loaded=%d/%d target_files_done=%d/%d pct=%.1f skipped=%d cached=%d rows_scanned=%d rows_deleted=%d position_delete_files=%d files_per_s=%.1f eta_ms=%d busy_threads=%d/%d",
+          table,
+          ref,
+          currentPhase,
+          (now - startNanos) / 1_000_000,
+          deleteManifests.get(),
+          targetsPlanned.get(),
+          loaded,
+          deleteFilesTotal,
+          done,
+          total,
+          total == 0 ? 0d : done * 100d / total,
+          skippedFiles.get(),
+          cachedFiles.get(),
+          scannedRows.get(),
+          deletedRows.get(),
+          positionDeletes.size(),
+          perSecond,
+          etaMs,
+          busyThreads.get(),
+          threads);
+    }
+
     Details details(long manifestMs, long loadWallNanos, long scanWallNanos) {
       Map<String, Long> misses = Maps.newTreeMap();
       cacheMisses.forEach((reason, count) -> misses.put(reason, count.get()));
@@ -772,7 +931,7 @@ public class EqualityDeleteResolver {
           boundsChecked.get(),
           boundsIneligibleGenericKey.get(),
           boundsIneligibleNoBounds.get(),
-          deleteManifests,
+          deleteManifests.get(),
           manifestMs,
           loadThreads,
           parallelism(loadBusyNanos.get(), loadWallNanos),
