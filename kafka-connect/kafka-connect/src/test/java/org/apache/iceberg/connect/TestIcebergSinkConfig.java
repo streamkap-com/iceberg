@@ -140,13 +140,16 @@ public class TestIcebergSinkConfig {
     assertThat(config.equalityDeleteResolverEnabled()).isFalse();
     assertThat(config.equalityDeleteResolverThreads()).isEqualTo(8);
     assertThat(config.equalityDeleteResolverBranch()).isEqualTo("streamkap-ingest");
+    assertThat(config.equalityDeleteResolverCompositeLongKeys()).isFalse();
 
     Map<String, String> on =
         ImmutableMap.<String, String>builder()
             .putAll(props)
             .put("iceberg.tables.equality-delete-resolver.enabled", "true")
             .put("iceberg.tables.equality-delete-resolver.threads", "32")
+            .put("iceberg.tables.equality-delete-resolver.composite-long-keys", "true")
             .build();
+    assertThat(new IcebergSinkConfig(on).equalityDeleteResolverCompositeLongKeys()).isTrue();
     assertThat(new IcebergSinkConfig(on).equalityDeleteResolverEnabled()).isTrue();
     assertThat(new IcebergSinkConfig(on).equalityDeleteResolverThreads()).isEqualTo(32);
   }

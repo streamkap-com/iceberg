@@ -251,8 +251,7 @@ public class TestIntegrationV3 extends IntegrationTestBase {
     assertThat(deletes).isNotEmpty();
     assertThat(deletes)
         .allSatisfy(
-            deleteFile ->
-                assertThat(deleteFile.content()).isEqualTo(FileContent.EQUALITY_DELETES));
+            deleteFile -> assertThat(deleteFile.content()).isEqualTo(FileContent.EQUALITY_DELETES));
   }
 
   // -- CDC mode with hard deletes on V3 --

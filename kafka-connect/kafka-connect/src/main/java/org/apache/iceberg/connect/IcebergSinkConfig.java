@@ -103,6 +103,8 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final String COMMIT_INTERVAL_MS_PROP = "iceberg.control.commit.interval-ms";
   private static final int COMMIT_INTERVAL_MS_DEFAULT = 300_000;
   private static final String COMMIT_TIMEOUT_MS_PROP = "iceberg.control.commit.timeout-ms";
+  private static final String COMMIT_PER_CYCLE_SNAPSHOTS_PROP =
+      "iceberg.control.commit.per-cycle-snapshots";
   private static final int COMMIT_TIMEOUT_MS_DEFAULT = 30_000;
   private static final String COMMIT_THREADS_PROP = "iceberg.control.commit.threads";
   private static final String CONNECT_GROUP_ID_PROP = "iceberg.connect.group-id";
@@ -159,6 +161,8 @@ public class IcebergSinkConfig extends AbstractConfig {
       "iceberg.tables.equality-delete-resolver.branch";
   private static final String TABLES_EQ_DELETE_RESOLVER_KEY_CACHE_BYTES_PROP =
       "iceberg.tables.equality-delete-resolver.key-cache-bytes";
+  private static final String TABLES_EQ_DELETE_RESOLVER_COMPOSITE_LONG_KEYS_PROP =
+      "iceberg.tables.equality-delete-resolver.composite-long-keys";
   private static final int TABLES_COMPACTION_THREADS_DEFAULT = 1;
 
   private static final String COORDINATOR_EXECUTOR_KEEP_ALIVE_TIMEOUT_MS =
@@ -340,6 +344,15 @@ public class IcebergSinkConfig extends AbstractConfig {
         Importance.MEDIUM,
         "Coordinator time to wait for worker responses before committing, in millis");
     configDef.define(
+        COMMIT_PER_CYCLE_SNAPSHOTS_PROP,
+        ConfigDef.Type.BOOLEAN,
+        false,
+        Importance.LOW,
+        "Commit files left from earlier commit cycles (a failed commit, answers after a timeout, a "
+            + "replay after a coordinator restart) in their own snapshots, oldest first, before the "
+            + "current cycle, so each cycle keeps its own sequence number and upsert deletes of a "
+            + "newer cycle apply to an older cycle's rows; off commits them all in one snapshot");
+    configDef.define(
         COMMIT_THREADS_PROP,
         ConfigDef.Type.INT,
         Runtime.getRuntime().availableProcessors() * 2,
@@ -459,6 +472,15 @@ public class IcebergSinkConfig extends AbstractConfig {
         Importance.LOW,
         "Heap the equality-delete resolver may use to cache data files' key columns, so a later "
             + "resolve reads only files it has not seen; 0 disables");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_COMPOSITE_LONG_KEYS_PROP,
+        ConfigDef.Type.BOOLEAN,
+        false,
+        Importance.LOW,
+        "Give equality keys of two or more integral columns (int, long, date, time, timestamp) "
+            + "the equality-delete resolver's fast path: primitive key sets, cached key columns, "
+            + "bounds pruning per key column, and a key-column cache that keeps a stable share "
+            + "of a sweep larger than itself instead of thrashing");
     configDef.define(
         TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP,
         ConfigDef.Type.STRING,
@@ -691,6 +713,10 @@ public class IcebergSinkConfig extends AbstractConfig {
     return getInt(COMMIT_TIMEOUT_MS_PROP);
   }
 
+  public boolean commitPerCycleSnapshots() {
+    return getBoolean(COMMIT_PER_CYCLE_SNAPSHOTS_PROP);
+  }
+
   public int commitThreads() {
     return getInt(COMMIT_THREADS_PROP);
   }
@@ -798,6 +824,10 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public long equalityDeleteResolverKeyCacheBytes() {
     return getLong(TABLES_EQ_DELETE_RESOLVER_KEY_CACHE_BYTES_PROP);
+  }
+
+  public boolean equalityDeleteResolverCompositeLongKeys() {
+    return getBoolean(TABLES_EQ_DELETE_RESOLVER_COMPOSITE_LONG_KEYS_PROP);
   }
 
   public String equalityDeleteResolverBranch() {

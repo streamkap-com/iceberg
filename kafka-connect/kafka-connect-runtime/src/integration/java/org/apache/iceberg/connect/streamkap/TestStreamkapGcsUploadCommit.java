@@ -165,7 +165,7 @@ public class TestStreamkapGcsUploadCommit {
   private static final Logger LOG = LoggerFactory.getLogger(TestStreamkapGcsUploadCommit.class);
 
   private static final String DB = "streamkap_gcs_it";
-  private static final String BOOTSTRAP_SERVERS = "localhost:29092";
+  private static final String BOOTSTRAP_SERVERS = TestContext.BOOTSTRAP_SERVERS;
   private static final String COMPOSE_OVERRIDE = "./docker/docker-compose.gcs.yml";
   private static final String JMX_URL = "service:jmx:rmi:///jndi/rmi://localhost:19999/jmxrmi";
   private static final String GCS_FILE_IO = GCSFileIO.class.getName();
@@ -973,7 +973,7 @@ public class TestStreamkapGcsUploadCommit {
         "local",
         ImmutableMap.<String, String>builder()
             .putAll(gcsProperties())
-            .put("uri", "http://localhost:8181")
+            .put("uri", TestContext.LOCAL_CATALOG_URI)
             .put("io-impl", GCS_FILE_IO)
             .build());
     return catalog;
