@@ -53,6 +53,7 @@ import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotAncestryValidator;
 import org.apache.iceberg.SnapshotRef;
+import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -295,6 +296,23 @@ class Coordinator extends Channel {
    * published branch to it. A failed resolve publishes nothing this cycle (the next one resolves
    * everything left); a failed fast-forward means the published branch moved outside the sink.
    */
+  /**
+   * Streamkap: equality-delete rows live at the resolver branch head, from its snapshot summary.
+   */
+  private long unresolvedEqualityDeletes(Table table) {
+    table.refresh();
+    Snapshot head = table.snapshot(resolverBranch);
+    if (head == null || head.summary() == null) {
+      return 0;
+    }
+    String total = head.summary().get(SnapshotSummary.TOTAL_EQ_DELETES_PROP);
+    try {
+      return total == null ? 0 : Long.parseLong(total);
+    } catch (NumberFormatException e) {
+      return 0;
+    }
+  }
+
   private void resolveAndPublish(
       Table table, TableIdentifier tableIdentifier, boolean resolve, CommitPhases cycle) {
     resolveAndPublish(table, tableIdentifier, resolve, cycle, null, List.of());
@@ -313,6 +331,17 @@ class Coordinator extends Channel {
     String published = publishBranch(tableIdentifier);
     String publishedRef = published == null ? SnapshotRef.MAIN_BRANCH : published;
     long start = System.nanoTime();
+    // Streamkap: never publish an ingest head that still holds equality deletes (a resolve that
+    // failed or was cut by a rebalance, then a compaction or an append-only cycle): resolve first
+    if (!resolve && unresolvedEqualityDeletes(table) > 0) {
+      LOG.info(
+          "Table {}: {} still holds {} equality delete(s) from an earlier cycle, resolving before publishing {}",
+          tableIdentifier,
+          resolverBranch,
+          unresolvedEqualityDeletes(table),
+          publishedRef);
+      resolve = true;
+    }
     if (resolve) {
       tableStage(tableIdentifier, "resolving");
       try {

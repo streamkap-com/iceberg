@@ -44,6 +44,7 @@ import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.connect.events.AvroUtil;
@@ -171,6 +172,35 @@ public class TestCoordinator extends ChannelTestBase {
             "commit_complete_ms=",
             "compaction_ms=-1",
             "expiry_ms=-1");
+  }
+
+  @Test
+  public void testUnresolvedEqualityDeletesAreResolvedBeforePublishing() {
+    when(config.equalityDeleteResolverEnabled()).thenReturn(true);
+    when(config.equalityDeleteResolverThreads()).thenReturn(2);
+    when(config.equalityDeleteResolverBranch()).thenReturn("streamkap-ingest");
+    // an earlier cycle committed an equality delete to the ingest branch, then its resolve was cut
+    table
+        .newRowDelta()
+        .addRows(EventTestUtil.createDataFile("data-earlier.parquet"))
+        .addDeletes(EventTestUtil.createDeleteFile("eq-earlier.parquet"))
+        .toBranch("streamkap-ingest")
+        .commit();
+    table.refresh();
+    assertThat(table.snapshot("streamkap-ingest").summary())
+        .containsEntry(SnapshotSummary.TOTAL_EQ_DELETES_PROP, "1");
+
+    // this cycle carries no delete file, so it does not ask for a resolve itself
+    coordinatorTest(
+        ImmutableList.of(EventTestUtil.createDataFile("data-append.parquet")),
+        ImmutableList.of(),
+        EventTestUtil.now());
+
+    table.refresh();
+    Snapshot ingest = table.snapshot("streamkap-ingest");
+    assertThat(ingest.summary()).containsEntry(SnapshotSummary.TOTAL_EQ_DELETES_PROP, "0");
+    // main reaches the ingest head only after the leftover equality delete was resolved
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(ingest.snapshotId());
   }
 
   @Test
