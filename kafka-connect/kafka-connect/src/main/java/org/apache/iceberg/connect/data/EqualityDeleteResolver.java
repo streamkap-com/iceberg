@@ -28,10 +28,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
@@ -47,6 +50,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotAncestryValidator;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
@@ -57,11 +61,13 @@ import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTesting;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
@@ -69,6 +75,7 @@ import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.ContentFileUtil;
 import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.util.SnapshotUtil;
 import org.apache.iceberg.util.StructLikeSet;
@@ -157,12 +164,230 @@ public class EqualityDeleteResolver {
     this.targetFileHook = hook;
   }
 
+  // ---- Streamkap: distributed resolve (phase 1), one shard per task, one commit ----
+
+  /** The equality-delete files live at {@code snapshot}, without column stats. */
+  public static List<DeleteFile> liveEqualityDeletes(Table table, Snapshot snapshot) {
+    return liveEqualityDeletes(
+        table, snapshot, new RunStats(table.name(), String.valueOf(snapshot.snapshotId()), 0, 1));
+  }
+
+  /**
+   * An equality delete of an unpartitioned spec applies to data files of every partition and spec,
+   * so its targets cannot be split by partition: such a snapshot is resolved centrally.
+   */
+  public static boolean hasGlobalEqualityDeletes(Table table, List<DeleteFile> equalityDeletes) {
+    return equalityDeletes.stream()
+        .anyMatch(delete -> table.specs().get(delete.specId()).isUnpartitioned());
+  }
+
+  /**
+   * Computes the position deletes of the targets of {@code snapshotId} that {@code owned} accepts,
+   * the same compute {@link #resolve} runs over every target, and commits nothing: the caller owns
+   * the returned files (commits or deletes them). {@code stop} is checked before every file; when
+   * it turns true the compute throws {@link CancellationException} and deletes what it wrote.
+   */
+  public Shard computeShard(
+      Table table, long snapshotId, Predicate<DataFile> owned, BooleanSupplier stop) {
+    Snapshot head = table.snapshot(snapshotId);
+    Preconditions.checkArgument(
+        head != null, "Snapshot %s of table %s not found", snapshotId, table.name());
+    String ref = "snapshot " + snapshotId + " (shard)";
+    RunStats run = new RunStats(table.name(), ref, progressIntervalMs, threads);
+    try (ProgressTicker ticker =
+        ProgressTicker.start(LOG, "resolve", progressIntervalMs, run::progressLine, run.interval)) {
+      long start = System.nanoTime();
+      List<DeleteFile> equalityDeletes = liveEqualityDeletes(table, head, run);
+      if (equalityDeletes.isEmpty()) {
+        return new Shard(List.of(), Result.EMPTY);
+      }
+      Computed computed = compute(table, head, equalityDeletes, owned, stop, run);
+      Result result =
+          new Result(
+              equalityDeletes.size(),
+              computed.deleteKeys.get(),
+              computed.targets.size(),
+              run.skippedFiles.get(),
+              run.cachedFiles.get(),
+              run.scannedRows.get(),
+              run.deletedRows.get(),
+              computed.positionDeletes.size(),
+              (computed.planned - start) / 1_000_000,
+              (computed.loaded - computed.planned) / 1_000_000,
+              (computed.scanned - computed.loaded) / 1_000_000,
+              0,
+              run.details(
+                  (computed.manifestsRead - start) / 1_000_000,
+                  computed.loaded - computed.planned,
+                  computed.scanned - computed.loaded));
+      result.fileStats = run.files.flush();
+      return new Shard(ImmutableList.copyOf(computed.positionDeletes), result);
+    }
+  }
+
+  /**
+   * Commits the shards of a distributed resolve of {@code head} in one RowDelta, like {@link
+   * #resolve}: validated from {@code head}, every data file a position delete points at must still
+   * exist, all {@code equalityDeletes} (every one live at {@code head}) removed, the sink offsets
+   * carried. Stricter than the central commit: the branch head must still be {@code head}, so no
+   * concurrent change (an unmatched target rewritten, a zombie coordinator) is ever rebased onto.
+   * On failure the position-delete files are deleted and the exception is rethrown.
+   */
+  public void commitShards(
+      Table table,
+      String branch,
+      Snapshot head,
+      List<DeleteFile> equalityDeletes,
+      List<DeleteFile> positionDeletes,
+      Map<String, String> summary) {
+    Set<String> referenced = Sets.newHashSet();
+    for (DeleteFile delete : positionDeletes) {
+      Preconditions.checkState(
+          delete.content() == FileContent.POSITION_DELETES,
+          "Not a position-delete file: %s",
+          delete.location());
+      String dataFile = ContentFileUtil.referencedDataFileLocation(delete);
+      Preconditions.checkState(
+          dataFile != null,
+          "Position-delete file %s does not reference a single data file",
+          delete.location());
+      referenced.add(dataFile);
+    }
+    long headId = head.snapshotId();
+    RowDelta rowDelta = table.newRowDelta().validateFromSnapshot(headId);
+    rowDelta.validateDataFilesExist(referenced);
+    rowDelta.validateWith(
+        new SnapshotAncestryValidator() {
+          private Long found;
+
+          @Override
+          public boolean validate(Iterable<Snapshot> baseSnapshots) {
+            java.util.Iterator<Snapshot> iterator = baseSnapshots.iterator();
+            found = iterator.hasNext() ? iterator.next().snapshotId() : null;
+            return found != null && found == headId;
+          }
+
+          @Override
+          public String errorMessage() {
+            return String.format(
+                Locale.ROOT,
+                "branch head moved from %s to %s during the distributed resolve",
+                headId,
+                found);
+          }
+        });
+    positionDeletes.forEach(rowDelta::addDeletes);
+    equalityDeletes.forEach(rowDelta::removeDeletes);
+    rowDelta.set("streamkap.equality-deletes-resolved", String.valueOf(equalityDeletes.size()));
+    summary.forEach(rowDelta::set);
+    sinkOffsets(table, head).forEach(rowDelta::set);
+    if (branch != null) {
+      rowDelta.toBranch(branch);
+    }
+    try {
+      rowDelta.commit();
+    } catch (CommitStateUnknownException e) {
+      // the commit may have landed: its files must stay
+      throw e;
+    } catch (RuntimeException e) {
+      positionDeletes.forEach(file -> deleteQuietly(table, file));
+      throw e;
+    }
+  }
+
+  /** The position deletes of one shard (owned by the caller) and the compute's counters. */
+  public static class Shard {
+    private final List<DeleteFile> positionDeletes;
+    private final Result result;
+
+    Shard(List<DeleteFile> positionDeletes, Result result) {
+      this.positionDeletes = positionDeletes;
+      this.result = result;
+    }
+
+    public List<DeleteFile> positionDeletes() {
+      return positionDeletes;
+    }
+
+    public Result result() {
+      return result;
+    }
+  }
+
   private Result resolve(Table table, String branch, String ref, Snapshot head, RunStats run) {
     long start = System.nanoTime();
     List<DeleteFile> equalityDeletes = liveEqualityDeletes(table, head, run);
     if (equalityDeletes.isEmpty()) {
       return Result.EMPTY;
     }
+    // every target, no stop: the central resolve, the same compute a shard runs with a filter
+    Computed computed = compute(table, head, equalityDeletes, file -> true, () -> false, run);
+    List<FileScanTask> targets = computed.targets;
+    List<DeleteFile> positionDeletes = computed.positionDeletes;
+    long manifestsRead = computed.manifestsRead;
+    long planned = computed.planned;
+    long loaded = computed.loaded;
+    long scanned = computed.scanned;
+    AtomicLong deleteKeys = computed.deleteKeys;
+    AtomicLong scannedRows = run.scannedRows;
+    AtomicLong deletedRows = run.deletedRows;
+    AtomicLong skippedFiles = run.skippedFiles;
+    AtomicLong cachedFiles = run.cachedFiles;
+    run.phase("commit");
+
+    RowDelta rowDelta = table.newRowDelta().validateFromSnapshot(head.snapshotId());
+    rowDelta.validateDataFilesExist(
+        targets.stream().map(task -> task.file().location()).collect(Collectors.toList()));
+    positionDeletes.forEach(rowDelta::addDeletes);
+    equalityDeletes.forEach(rowDelta::removeDeletes);
+    rowDelta.set("streamkap.equality-deletes-resolved", String.valueOf(equalityDeletes.size()));
+    // carry the sink offsets, like compaction commits: expiry must never leave the head without
+    // them
+    sinkOffsets(table, head).forEach(rowDelta::set);
+    if (branch != null) {
+      rowDelta.toBranch(branch);
+    }
+    try {
+      rowDelta.commit();
+    } catch (RuntimeException e) {
+      positionDeletes.forEach(file -> deleteQuietly(table, file));
+      throw e;
+    }
+    long committed = System.nanoTime();
+
+    Result result =
+        new Result(
+            equalityDeletes.size(),
+            deleteKeys.get(),
+            targets.size(),
+            skippedFiles.get(),
+            cachedFiles.get(),
+            scannedRows.get(),
+            deletedRows.get(),
+            positionDeletes.size(),
+            (planned - start) / 1_000_000,
+            (loaded - planned) / 1_000_000,
+            (scanned - loaded) / 1_000_000,
+            (committed - scanned) / 1_000_000,
+            run.details((manifestsRead - start) / 1_000_000, loaded - planned, scanned - loaded));
+    LOG.info("Resolved equality deletes for table {} branch {}: {}", table.name(), ref, result);
+    result.fileStats = run.files.flush();
+    return result;
+  }
+
+  /**
+   * Plans the targets of {@code head} that {@code owned} accepts (data files with an applicable
+   * equality delete), loads the equality-delete files applied to them and writes one
+   * position-delete file per data file with matched rows; commits nothing. {@code stop} is checked
+   * before every file: true aborts the compute, deleting the files written so far.
+   */
+  private Computed compute(
+      Table table,
+      Snapshot head,
+      List<DeleteFile> equalityDeletes,
+      Predicate<DataFile> owned,
+      BooleanSupplier stop,
+      RunStats run) {
     keyCache.startResolve(table.name());
     long manifestsRead = System.nanoTime();
 
@@ -176,7 +401,8 @@ public class EqualityDeleteResolver {
     try (CloseableIterable<FileScanTask> tasks =
         table.newScan().useSnapshot(head.snapshotId()).includeColumnStats(keyColumns).planFiles()) {
       for (FileScanTask task : tasks) {
-        if (task.deletes().stream().anyMatch(d -> d.content() == FileContent.EQUALITY_DELETES)) {
+        if (task.deletes().stream().anyMatch(d -> d.content() == FileContent.EQUALITY_DELETES)
+            && owned.test(task.file())) {
           targets.add(task);
           run.targetsPlanned.incrementAndGet();
         }
@@ -203,6 +429,7 @@ public class EqualityDeleteResolver {
     runParallel(
         toLoad,
         delete -> {
+          checkNotStopped(stop);
           run.busyThreads.incrementAndGet();
           long loadStart = System.nanoTime();
           try {
@@ -247,14 +474,12 @@ public class EqualityDeleteResolver {
     run.positionDeletes = positionDeletes;
     run.targetsTotal = targets.size();
     run.phase("scan");
-    AtomicLong scannedRows = run.scannedRows;
-    AtomicLong deletedRows = run.deletedRows;
     AtomicLong skippedFiles = run.skippedFiles;
-    AtomicLong cachedFiles = run.cachedFiles;
     try {
       runParallel(
           targets,
           task -> {
+            checkNotStopped(stop);
             run.busyThreads.incrementAndGet();
             long taskStart = System.nanoTime();
             try {
@@ -307,46 +532,42 @@ public class EqualityDeleteResolver {
     }
     long scanned = System.nanoTime();
     run.scanThreads = threadsFor(targets.size());
-    run.phase("commit");
+    return new Computed(
+        targets, positionDeletes, deleteKeys, manifestsRead, planned, loaded, scanned);
+  }
 
-    RowDelta rowDelta = table.newRowDelta().validateFromSnapshot(head.snapshotId());
-    rowDelta.validateDataFilesExist(
-        targets.stream().map(task -> task.file().location()).collect(Collectors.toList()));
-    positionDeletes.forEach(rowDelta::addDeletes);
-    equalityDeletes.forEach(rowDelta::removeDeletes);
-    rowDelta.set("streamkap.equality-deletes-resolved", String.valueOf(equalityDeletes.size()));
-    // carry the sink offsets, like compaction commits: expiry must never leave the head without
-    // them
-    sinkOffsets(table, head).forEach(rowDelta::set);
-    if (branch != null) {
-      rowDelta.toBranch(branch);
+  private static void checkNotStopped(BooleanSupplier stop) {
+    if (stop.getAsBoolean()) {
+      throw new CancellationException("Resolve stopped");
     }
-    try {
-      rowDelta.commit();
-    } catch (RuntimeException e) {
-      positionDeletes.forEach(file -> deleteQuietly(table, file));
-      throw e;
-    }
-    long committed = System.nanoTime();
+  }
 
-    Result result =
-        new Result(
-            equalityDeletes.size(),
-            deleteKeys.get(),
-            targets.size(),
-            skippedFiles.get(),
-            cachedFiles.get(),
-            scannedRows.get(),
-            deletedRows.get(),
-            positionDeletes.size(),
-            (planned - start) / 1_000_000,
-            (loaded - planned) / 1_000_000,
-            (scanned - loaded) / 1_000_000,
-            (committed - scanned) / 1_000_000,
-            run.details((manifestsRead - start) / 1_000_000, loaded - planned, scanned - loaded));
-    LOG.info("Resolved equality deletes for table {} branch {}: {}", table.name(), ref, result);
-    result.fileStats = run.files.flush();
-    return result;
+  /** What {@link #compute} planned and wrote, with its phase end times. */
+  private static final class Computed {
+    private final List<FileScanTask> targets;
+    private final List<DeleteFile> positionDeletes;
+    private final AtomicLong deleteKeys;
+    private final long manifestsRead;
+    private final long planned;
+    private final long loaded;
+    private final long scanned;
+
+    Computed(
+        List<FileScanTask> targets,
+        List<DeleteFile> positionDeletes,
+        AtomicLong deleteKeys,
+        long manifestsRead,
+        long planned,
+        long loaded,
+        long scanned) {
+      this.targets = targets;
+      this.positionDeletes = positionDeletes;
+      this.deleteKeys = deleteKeys;
+      this.manifestsRead = manifestsRead;
+      this.planned = planned;
+      this.loaded = loaded;
+      this.scanned = scanned;
+    }
   }
 
   private int threadsFor(int items) {

@@ -107,6 +107,10 @@ class Coordinator extends Channel {
   private final int compactionCommitThreshold;
   private final EqualityDeleteResolver resolver;
   private final String resolverBranch;
+  // Streamkap: null unless the resolver is on and distributed
+  private final DistributedResolver distributedResolver;
+  // keys (producer ids) of the workers whose DATA_COMPLETE for the current commit arrived
+  private final Set<String> answeredWorkers = ConcurrentHashMap.newKeySet();
   // null: expiry runs inline in compact(), on the coordinator thread
   private final ExecutorService expireExec;
   private volatile Future<?> expiry;
@@ -202,6 +206,26 @@ class Coordinator extends Channel {
       this.resolver = null;
       this.resolverBranch = null;
     }
+    if (resolver != null && config.equalityDeleteResolverDistributed()) {
+      this.distributedResolver =
+          new DistributedResolver(
+              resolver,
+              clientFactory,
+              config.controlTopic(),
+              config.connectGroupId(),
+              config.equalityDeleteResolverDistributedTimeoutMs(),
+              Math.min(
+                  config.equalityDeleteResolverDistributedAckTimeoutMs(),
+                  config.equalityDeleteResolverDistributedTimeoutMs()),
+              this::send,
+              () -> terminated);
+      LOG.info(
+          "Distributed equality-delete resolve on: shards computed by the workers that answered each commit, timeout {} ms, {} thread(s) per worker",
+          config.equalityDeleteResolverDistributedTimeoutMs(),
+          config.equalityDeleteResolverDistributedThreads());
+    } else {
+      this.distributedResolver = null;
+    }
 
     LOG.info(
         "Coordinator started for {} member(s), {} partition(s), commit interval {} ms, timeout {} ms, compaction {} (every {} commits, target {} bytes, equality-delete threshold {}, delete-file threshold {}, max files {}, max bytes {}, threads {}, expire {} retain-last {})",
@@ -273,6 +297,16 @@ class Coordinator extends Channel {
    */
   private void resolveAndPublish(
       Table table, TableIdentifier tableIdentifier, boolean resolve, CommitPhases cycle) {
+    resolveAndPublish(table, tableIdentifier, resolve, cycle, null, List.of());
+  }
+
+  private void resolveAndPublish(
+      Table table,
+      TableIdentifier tableIdentifier,
+      boolean resolve,
+      CommitPhases cycle,
+      TableReference tableReference,
+      List<String> workers) {
     if (resolver == null) {
       return;
     }
@@ -282,9 +316,13 @@ class Coordinator extends Channel {
     if (resolve) {
       tableStage(tableIdentifier, "resolving");
       try {
-        EqualityDeleteResolver.Result result;
+        Object result;
         try {
-          result = resolver.resolve(table, resolverBranch);
+          if (distributedResolver != null && tableReference != null) {
+            result = distributedResolver.resolve(table, resolverBranch, tableReference, workers);
+          } else {
+            result = resolver.resolve(table, resolverBranch);
+          }
         } finally {
           heartbeatWindow.time("resolve", System.nanoTime() - start);
           if (cycle != null) {
@@ -340,6 +378,7 @@ class Coordinator extends Channel {
       // send out begin commit
       commitState.startNewCommit();
       answeredPartitions.clear();
+      answeredWorkers.clear();
       tableStages.clear();
       setPhase("waiting_answers");
       phases =
@@ -381,6 +420,7 @@ class Coordinator extends Channel {
       case DATA_COMPLETE:
         commitState.addReady(envelope);
         recordAnswer((DataComplete) envelope.event().payload());
+        recordWorker(envelope);
         if (commitState.isCommitReady(totalPartitionCount)) {
           if (phases != null) {
             phases.answersEnded(false);
@@ -407,6 +447,15 @@ class Coordinator extends Channel {
                 new TopicPartition(assignments.get(0).topic(), assignments.get(0).partition()),
                 "unknown");
     phases.memberAnswered(member, assignments.size());
+  }
+
+  /** Streamkap: the worker behind a DATA_COMPLETE of the current commit, a resolve shard owner. */
+  private void recordWorker(Envelope envelope) {
+    UUID current = commitState.currentCommitId();
+    DataComplete dataComplete = (DataComplete) envelope.event().payload();
+    if (envelope.key() != null && current != null && current.equals(dataComplete.commitId())) {
+      answeredWorkers.add(envelope.key());
+    }
   }
 
   /** Which members never answered: a task with no records has no worker and never answers. */
@@ -474,6 +523,7 @@ class Coordinator extends Channel {
     long tablesStart = System.nanoTime();
     CommitPhases cycle = phases;
     commitMap.keySet().forEach(ref -> tableStage(ref.identifier(), "queued"));
+    List<String> workers = List.copyOf(answeredWorkers);
 
     try {
       Tasks.foreach(commitMap.entrySet())
@@ -482,7 +532,12 @@ class Coordinator extends Channel {
           .run(
               entry -> {
                 commitToTable(
-                    entry.getKey(), entry.getValue(), controlTopicOffsets(), validThroughTs, cycle);
+                    entry.getKey(),
+                    entry.getValue(),
+                    controlTopicOffsets(),
+                    validThroughTs,
+                    cycle,
+                    workers);
               });
     } finally {
       if (cycle != null) {
@@ -650,7 +705,8 @@ class Coordinator extends Channel {
       List<Envelope> envelopeList,
       Map<Integer, Long> controlTopicOffsets,
       OffsetDateTime validThroughTs,
-      CommitPhases cycle) {
+      CommitPhases cycle,
+      List<String> workers) {
     TableIdentifier tableIdentifier = tableReference.identifier();
     long start = System.nanoTime();
     tableStage(tableIdentifier, "load_table");
@@ -776,7 +832,7 @@ class Coordinator extends Channel {
           envelopeList.size(),
           staleEvents);
       if (resolveOlder) {
-        resolveAndPublish(table, tableIdentifier, true, cycle);
+        resolveAndPublish(table, tableIdentifier, true, cycle, tableReference, workers);
       }
     } else {
       String taskId = String.format("%s-%s", config.connectorName(), config.taskId());
@@ -836,7 +892,13 @@ class Coordinator extends Channel {
               (committedNanos - commitStart) / 1_000_000,
               attempts.get());
 
-      resolveAndPublish(table, tableIdentifier, !deleteFiles.isEmpty() || resolveOlder, cycle);
+      resolveAndPublish(
+          table,
+          tableIdentifier,
+          !deleteFiles.isEmpty() || resolveOlder,
+          cycle,
+          tableReference,
+          workers);
 
       Long snapshotId = latestSnapshot(table, branch).snapshotId();
       Event event =

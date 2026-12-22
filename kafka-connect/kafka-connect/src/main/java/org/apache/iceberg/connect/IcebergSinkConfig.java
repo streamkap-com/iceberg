@@ -163,6 +163,16 @@ public class IcebergSinkConfig extends AbstractConfig {
       "iceberg.tables.equality-delete-resolver.key-cache-bytes";
   private static final String TABLES_EQ_DELETE_RESOLVER_COMPOSITE_LONG_KEYS_PROP =
       "iceberg.tables.equality-delete-resolver.composite-long-keys";
+  private static final String TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_PROP =
+      "iceberg.tables.equality-delete-resolver.distributed";
+  private static final String TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_TIMEOUT_MS_PROP =
+      "iceberg.tables.equality-delete-resolver.distributed.timeout-ms";
+  private static final String TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_THREADS_PROP =
+      "iceberg.tables.equality-delete-resolver.distributed.threads";
+  private static final String TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_ACK_TIMEOUT_MS_PROP =
+      "iceberg.tables.equality-delete-resolver.distributed.ack-timeout-ms";
+  private static final String TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_KEY_CACHE_BYTES_PROP =
+      "iceberg.tables.equality-delete-resolver.distributed.key-cache-bytes";
   private static final int TABLES_COMPACTION_THREADS_DEFAULT = 1;
 
   private static final String COORDINATOR_EXECUTOR_KEEP_ALIVE_TIMEOUT_MS =
@@ -481,6 +491,50 @@ public class IcebergSinkConfig extends AbstractConfig {
             + "the equality-delete resolver's fast path: primitive key sets, cached key columns, "
             + "bounds pruning per key column, and a key-column cache that keeps a stable share "
             + "of a sweep larger than itself instead of thrashing");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_PROP,
+        ConfigDef.Type.BOOLEAN,
+        false,
+        Importance.LOW,
+        "Spread the equality-delete resolver's compute over the tasks that answered the commit: "
+            + "each resolves the Iceberg partitions of its shard on its own thread and returns a "
+            + "delete manifest, and the coordinator commits them in one snapshot, computing "
+            + "unanswered shards itself. Turn on only once every Connect worker runs a version "
+            + "that knows the resolve control events; turn off and wait one commit before a "
+            + "rollback");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_TIMEOUT_MS_PROP,
+        ConfigDef.Type.LONG,
+        900_000L,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "How long the coordinator waits for the tasks' shards of a distributed resolve before it "
+            + "computes the missing ones itself");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_THREADS_PROP,
+        ConfigDef.Type.INT,
+        4,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "Threads each task uses to compute its shard of a distributed resolve");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_ACK_TIMEOUT_MS_PROP,
+        ConfigDef.Type.LONG,
+        60_000L,
+        ConfigDef.Range.atLeast(1),
+        Importance.LOW,
+        "How long the coordinator waits for a task to acknowledge its shards of a distributed "
+            + "resolve before it computes them itself; a task restarted after it answered the "
+            + "commit never acknowledges. At most distributed.timeout-ms");
+    configDef.define(
+        TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_KEY_CACHE_BYTES_PROP,
+        ConfigDef.Type.LONG,
+        256L * 1024 * 1024,
+        ConfigDef.Range.atLeast(0),
+        Importance.LOW,
+        "Heap each task's distributed-resolve shard may use to cache data files' key columns; a "
+            + "shard reads about 1/shards of the table, so this is per task, and a pod holds up to "
+            + "its task count times this on top of the coordinator's key-cache-bytes; 0 disables");
     configDef.define(
         TABLES_EQ_DELETE_RESOLVER_BRANCH_PROP,
         ConfigDef.Type.STRING,
@@ -828,6 +882,26 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public boolean equalityDeleteResolverCompositeLongKeys() {
     return getBoolean(TABLES_EQ_DELETE_RESOLVER_COMPOSITE_LONG_KEYS_PROP);
+  }
+
+  public boolean equalityDeleteResolverDistributed() {
+    return getBoolean(TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_PROP);
+  }
+
+  public long equalityDeleteResolverDistributedTimeoutMs() {
+    return getLong(TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_TIMEOUT_MS_PROP);
+  }
+
+  public int equalityDeleteResolverDistributedThreads() {
+    return getInt(TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_THREADS_PROP);
+  }
+
+  public long equalityDeleteResolverDistributedAckTimeoutMs() {
+    return getLong(TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_ACK_TIMEOUT_MS_PROP);
+  }
+
+  public long equalityDeleteResolverDistributedKeyCacheBytes() {
+    return getLong(TABLES_EQ_DELETE_RESOLVER_DISTRIBUTED_KEY_CACHE_BYTES_PROP);
   }
 
   public String equalityDeleteResolverBranch() {

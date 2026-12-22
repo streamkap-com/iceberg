@@ -141,6 +141,11 @@ public class TestIcebergSinkConfig {
     assertThat(config.equalityDeleteResolverThreads()).isEqualTo(8);
     assertThat(config.equalityDeleteResolverBranch()).isEqualTo("streamkap-ingest");
     assertThat(config.equalityDeleteResolverCompositeLongKeys()).isFalse();
+    assertThat(config.equalityDeleteResolverDistributed()).isFalse();
+    assertThat(config.equalityDeleteResolverDistributedTimeoutMs()).isEqualTo(900_000L);
+    assertThat(config.equalityDeleteResolverDistributedThreads()).isEqualTo(4);
+    assertThat(config.equalityDeleteResolverDistributedAckTimeoutMs()).isEqualTo(60_000L);
+    assertThat(config.equalityDeleteResolverDistributedKeyCacheBytes()).isEqualTo(256L << 20);
 
     Map<String, String> on =
         ImmutableMap.<String, String>builder()
@@ -148,7 +153,14 @@ public class TestIcebergSinkConfig {
             .put("iceberg.tables.equality-delete-resolver.enabled", "true")
             .put("iceberg.tables.equality-delete-resolver.threads", "32")
             .put("iceberg.tables.equality-delete-resolver.composite-long-keys", "true")
+            .put("iceberg.tables.equality-delete-resolver.distributed", "true")
+            .put("iceberg.tables.equality-delete-resolver.distributed.timeout-ms", "60000")
+            .put("iceberg.tables.equality-delete-resolver.distributed.threads", "2")
             .build();
+    assertThat(new IcebergSinkConfig(on).equalityDeleteResolverDistributed()).isTrue();
+    assertThat(new IcebergSinkConfig(on).equalityDeleteResolverDistributedTimeoutMs())
+        .isEqualTo(60_000L);
+    assertThat(new IcebergSinkConfig(on).equalityDeleteResolverDistributedThreads()).isEqualTo(2);
     assertThat(new IcebergSinkConfig(on).equalityDeleteResolverCompositeLongKeys()).isTrue();
     assertThat(new IcebergSinkConfig(on).equalityDeleteResolverEnabled()).isTrue();
     assertThat(new IcebergSinkConfig(on).equalityDeleteResolverThreads()).isEqualTo(32);
