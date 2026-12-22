@@ -36,19 +36,17 @@ import org.apache.iceberg.types.Types;
 /** Class for Avro-related utility methods. */
 public class AvroUtil {
   static final Map<Integer, String> FIELD_ID_TO_CLASS =
-      ImmutableMap.of(
-          DataComplete.ASSIGNMENTS_ELEMENT,
-          TopicPartitionOffset.class.getName(),
-          DataFile.PARTITION_ID,
-          PartitionData.class.getName(),
-          DataWritten.TABLE_REFERENCE,
-          TableReference.class.getName(),
-          DataWritten.DATA_FILES_ELEMENT,
-          "org.apache.iceberg.GenericDataFile",
-          DataWritten.DELETE_FILES_ELEMENT,
-          "org.apache.iceberg.GenericDeleteFile",
-          CommitToTable.TABLE_REFERENCE,
-          TableReference.class.getName());
+      ImmutableMap.<Integer, String>builder()
+          .put(DataComplete.ASSIGNMENTS_ELEMENT, TopicPartitionOffset.class.getName())
+          .put(DataFile.PARTITION_ID, PartitionData.class.getName())
+          .put(DataWritten.TABLE_REFERENCE, TableReference.class.getName())
+          .put(DataWritten.DATA_FILES_ELEMENT, "org.apache.iceberg.GenericDataFile")
+          .put(DataWritten.DELETE_FILES_ELEMENT, "org.apache.iceberg.GenericDeleteFile")
+          .put(CommitToTable.TABLE_REFERENCE, TableReference.class.getName())
+          // Streamkap: distributed equality-delete resolve
+          .put(ResolveRequest.TABLE_REFERENCE, TableReference.class.getName())
+          .put(Resolved.TABLE_REFERENCE, TableReference.class.getName())
+          .buildOrThrow();
 
   public static byte[] encode(Event event) {
     try {

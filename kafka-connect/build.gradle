@@ -206,8 +206,9 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
 
   task integrationTest(type: Test) {
     useJUnitPlatform {
-      // Streamkap: ITs against real Google Cloud Storage run only in gcsIntegrationTest
-      excludeTags 'gcs'
+      // Streamkap: ITs against real Google Cloud Storage run only in gcsIntegrationTest, the
+      // multi-task stress IT only in stressTest
+      excludeTags 'gcs', 'stress'
     }
     testClassesDirs = sourceSets.integration.output.classesDirs
     classpath = sourceSets.integration.runtimeClasspath
@@ -225,6 +226,26 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
     jvmArgs += project.property('extraJvmArgs')
     maxHeapSize = "2g"
     // a measurement: rerun on every invocation, the env knobs are not task inputs
+    outputs.upToDateWhen { false }
+  }
+
+  // Streamkap: TestStreamkapMultiTaskUpsertStress, its own CI job. Knobs are STRESS_* env vars
+  // (STRESS_MODE ci|stress, STRESS_SEED, STRESS_FAULTS, STRESS_EXTRA_CONFIG, ...; see the class).
+  task stressTest(type: Test) {
+    useJUnitPlatform {
+      includeTags 'stress'
+    }
+    testClassesDirs = sourceSets.integration.output.classesDirs
+    classpath = sourceSets.integration.runtimeClasspath
+    jvmArgs += project.property('extraJvmArgs')
+    maxHeapSize = "2g"
+    environment System.getenv().findAll { it.key.startsWith('STRESS_') || it.key.startsWith('ICEBERG_IT_') }
+    testLogging {
+      events "started", "passed", "skipped", "failed"
+      showStandardStreams = true
+      exceptionFormat = "full"
+    }
+    // a run per invocation: the env knobs are not task inputs
     outputs.upToDateWhen { false }
   }
 
@@ -286,6 +307,7 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
   // Streamkap: the ITs run the hive distribution, the one the connector image ships
   integrationTest.dependsOn installHiveDist
   gcsIntegrationTest.dependsOn installDist, installHiveDist
+  stressTest.dependsOn installDist, installHiveDist
   check.dependsOn integrationTest
 
   assemble.dependsOn distZip, hiveDistZip

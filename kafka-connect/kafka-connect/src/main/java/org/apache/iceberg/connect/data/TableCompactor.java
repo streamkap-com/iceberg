@@ -50,6 +50,7 @@ import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotAncestryValidator;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
@@ -344,7 +345,7 @@ public class TableCompactor {
   private int expireCheckingOffsets(Table table, String branch) {
     Snapshot head = branchHead(table, branch);
     Map<String, String> offsetsBefore = head == null ? Map.of() : latestOffsets(table, head);
-    int expired = expireSnapshots(table);
+    int expired = expireSnapshots(table, branch);
     logOffsetsAfterExpiry(table, branch, offsetsBefore);
     return expired;
   }
@@ -1035,13 +1036,20 @@ public class TableCompactor {
    * Expire old snapshots, retaining the most recent ones. This physically deletes data files that
    * are no longer referenced by any retained snapshot.
    */
-  int expireSnapshots(Table table) {
+  int expireSnapshots(Table table, String branch) {
     Snapshot currentSnapshot = table.currentSnapshot();
     if (currentSnapshot == null) {
       return 0;
     }
 
     long expireTimestamp = System.currentTimeMillis();
+    // Streamkap: with the equality-delete resolver the sink writes a branch ahead of main, and main
+    // only fast-forwards along that branch's ancestry. Expiring the snapshots between main's head
+    // and the branch head (every snapshot after main's head when resolves keep failing) would cut
+    // that chain and leave main stuck for good, so nothing newer than main's head expires.
+    if (branch != null && !SnapshotRef.MAIN_BRANCH.equals(branch)) {
+      expireTimestamp = Math.min(expireTimestamp, currentSnapshot.timestampMillis());
+    }
 
     ExpireSnapshots expire =
         table.expireSnapshots().expireOlderThan(expireTimestamp).retainLast(retainLastSnapshots);

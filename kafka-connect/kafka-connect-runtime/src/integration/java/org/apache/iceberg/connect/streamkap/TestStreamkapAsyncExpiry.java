@@ -76,7 +76,7 @@ import org.junit.jupiter.api.Test;
  * <p>Not covered here: a sink commit landing while an expiry runs. At this scale an expiry takes
  * ~0.7 s and a commit cycle seconds, and the latency proxy slows both alike, so they never overlap;
  * {@code TestCoordinator#testAsyncExpiryDoesNotBlockCommits} proves it with a parked expiry. The
- * connector log is read with the {@code docker} CLI from the Connect container on port 8083.
+ * connector log is read with the {@code docker} CLI from the Connect container on the Connect port.
  */
 public class TestStreamkapAsyncExpiry {
 
@@ -331,8 +331,11 @@ public class TestStreamkapAsyncExpiry {
 
   /** The Connect container log since the test started. */
   private List<String> connectorLog() {
-    String container = run("docker", "ps", "-q", "--filter", "publish=8083").trim();
-    assertThat(container).as("Connect container publishing port 8083").isNotEmpty();
+    String container =
+        run("docker", "ps", "-q", "--filter", "publish=" + TestContext.CONNECT_PORT).trim();
+    assertThat(container)
+        .as("Connect container publishing port %d", TestContext.CONNECT_PORT)
+        .isNotEmpty();
     String log =
         run(
             "docker",

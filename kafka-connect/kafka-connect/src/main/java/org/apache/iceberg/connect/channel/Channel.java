@@ -142,9 +142,16 @@ abstract class Channel {
 
             Event event = AvroUtil.decode(record.value());
 
-            if (event.groupId().equals(connectGroupId)) {
+            // Streamkap: an event type of a newer version (another connector on this control
+            // topic, or a newer pod mid-rollout) is skipped, not a failed poll
+            if (!event.isKnownType()) {
+              LOG.debug(
+                  "Skipped control event of an unknown type at partition {} offset {}",
+                  record.partition(),
+                  record.offset());
+            } else if (event.groupId().equals(connectGroupId)) {
               LOG.debug("Received event of type: {}", event.type().name());
-              if (receive(new Envelope(event, record.partition(), record.offset()))) {
+              if (receive(new Envelope(event, record.partition(), record.offset(), record.key()))) {
                 LOG.info("Handled event of type: {}", event.type().name());
               }
             }
@@ -160,6 +167,19 @@ abstract class Channel {
     } finally {
       pollNanos += System.nanoTime() - start;
     }
+  }
+
+  /** Streamkap: this channel's id, the key of every event it sends. */
+  protected String producerId() {
+    return producerId;
+  }
+
+  protected String controlTopic() {
+    return controlTopic;
+  }
+
+  protected String connectGroupId() {
+    return connectGroupId;
   }
 
   /** Nanoseconds spent polling the control topic since this channel started. */

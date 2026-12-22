@@ -25,6 +25,7 @@ import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -52,6 +53,7 @@ import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotAncestryValidator;
 import org.apache.iceberg.SnapshotRef;
+import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -70,7 +72,10 @@ import org.apache.iceberg.connect.streamkap.JvmStats;
 import org.apache.iceberg.connect.streamkap.LogEvery;
 import org.apache.iceberg.connect.streamkap.ProgressTicker;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
+import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.relocated.com.google.common.collect.Streams;
 import org.apache.iceberg.relocated.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.apache.iceberg.util.SnapshotUtil;
@@ -103,6 +108,10 @@ class Coordinator extends Channel {
   private final int compactionCommitThreshold;
   private final EqualityDeleteResolver resolver;
   private final String resolverBranch;
+  // Streamkap: null unless the resolver is on and distributed
+  private final DistributedResolver distributedResolver;
+  // keys (producer ids) of the workers whose DATA_COMPLETE for the current commit arrived
+  private final Set<String> answeredWorkers = ConcurrentHashMap.newKeySet();
   // null: expiry runs inline in compact(), on the coordinator thread
   private final ExecutorService expireExec;
   private volatile Future<?> expiry;
@@ -191,11 +200,32 @@ class Coordinator extends Channel {
           new EqualityDeleteResolver(
               config.equalityDeleteResolverThreads(),
               config.equalityDeleteResolverKeyCacheBytes(),
-              config.statsLogIntervalMs());
+              config.statsLogIntervalMs(),
+              config.equalityDeleteResolverCompositeLongKeys());
       this.resolverBranch = config.equalityDeleteResolverBranch();
     } else {
       this.resolver = null;
       this.resolverBranch = null;
+    }
+    if (resolver != null && config.equalityDeleteResolverDistributed()) {
+      this.distributedResolver =
+          new DistributedResolver(
+              resolver,
+              clientFactory,
+              config.controlTopic(),
+              config.connectGroupId(),
+              config.equalityDeleteResolverDistributedTimeoutMs(),
+              Math.min(
+                  config.equalityDeleteResolverDistributedAckTimeoutMs(),
+                  config.equalityDeleteResolverDistributedTimeoutMs()),
+              this::send,
+              () -> terminated);
+      LOG.info(
+          "Distributed equality-delete resolve on: shards computed by the workers that answered each commit, timeout {} ms, {} thread(s) per worker",
+          config.equalityDeleteResolverDistributedTimeoutMs(),
+          config.equalityDeleteResolverDistributedThreads());
+    } else {
+      this.distributedResolver = null;
     }
 
     LOG.info(
@@ -266,20 +296,62 @@ class Coordinator extends Channel {
    * published branch to it. A failed resolve publishes nothing this cycle (the next one resolves
    * everything left); a failed fast-forward means the published branch moved outside the sink.
    */
+  /**
+   * Streamkap: equality-delete rows live at the resolver branch head, from its snapshot summary.
+   */
+  private long unresolvedEqualityDeletes(Table table) {
+    table.refresh();
+    Snapshot head = table.snapshot(resolverBranch);
+    if (head == null || head.summary() == null) {
+      return 0;
+    }
+    String total = head.summary().get(SnapshotSummary.TOTAL_EQ_DELETES_PROP);
+    try {
+      return total == null ? 0 : Long.parseLong(total);
+    } catch (NumberFormatException e) {
+      return 0;
+    }
+  }
+
   private void resolveAndPublish(
       Table table, TableIdentifier tableIdentifier, boolean resolve, CommitPhases cycle) {
+    resolveAndPublish(table, tableIdentifier, resolve, cycle, null, List.of());
+  }
+
+  private void resolveAndPublish(
+      Table table,
+      TableIdentifier tableIdentifier,
+      boolean resolve,
+      CommitPhases cycle,
+      TableReference tableReference,
+      List<String> workers) {
     if (resolver == null) {
       return;
     }
     String published = publishBranch(tableIdentifier);
     String publishedRef = published == null ? SnapshotRef.MAIN_BRANCH : published;
     long start = System.nanoTime();
+    // Streamkap: never publish an ingest head that still holds equality deletes (a resolve that
+    // failed or was cut by a rebalance, then a compaction or an append-only cycle): resolve first
+    if (!resolve && unresolvedEqualityDeletes(table) > 0) {
+      LOG.info(
+          "Table {}: {} still holds {} equality delete(s) from an earlier cycle, resolving before publishing {}",
+          tableIdentifier,
+          resolverBranch,
+          unresolvedEqualityDeletes(table),
+          publishedRef);
+      resolve = true;
+    }
     if (resolve) {
       tableStage(tableIdentifier, "resolving");
       try {
-        EqualityDeleteResolver.Result result;
+        Object result;
         try {
-          result = resolver.resolve(table, resolverBranch);
+          if (distributedResolver != null && tableReference != null) {
+            result = distributedResolver.resolve(table, resolverBranch, tableReference, workers);
+          } else {
+            result = resolver.resolve(table, resolverBranch);
+          }
         } finally {
           heartbeatWindow.time("resolve", System.nanoTime() - start);
           if (cycle != null) {
@@ -335,6 +407,7 @@ class Coordinator extends Channel {
       // send out begin commit
       commitState.startNewCommit();
       answeredPartitions.clear();
+      answeredWorkers.clear();
       tableStages.clear();
       setPhase("waiting_answers");
       phases =
@@ -362,6 +435,13 @@ class Coordinator extends Channel {
   @Override
   protected boolean receive(Envelope envelope) {
     switch (envelope.event().payload().type()) {
+      case START_COMMIT:
+        // Streamkap: cycle age for per-cycle snapshots, also for cycles of an earlier coordinator
+        if (config.commitPerCycleSnapshots()) {
+          commitState.recordStartCommit(
+              ((StartCommit) envelope.event().payload()).commitId(), envelope.event().timestamp());
+        }
+        return false;
       case DATA_WRITTEN:
         commitState.addResponse(envelope);
         bufferedDataWritten = commitState.responseCount();
@@ -369,6 +449,7 @@ class Coordinator extends Channel {
       case DATA_COMPLETE:
         commitState.addReady(envelope);
         recordAnswer((DataComplete) envelope.event().payload());
+        recordWorker(envelope);
         if (commitState.isCommitReady(totalPartitionCount)) {
           if (phases != null) {
             phases.answersEnded(false);
@@ -395,6 +476,15 @@ class Coordinator extends Channel {
                 new TopicPartition(assignments.get(0).topic(), assignments.get(0).partition()),
                 "unknown");
     phases.memberAnswered(member, assignments.size());
+  }
+
+  /** Streamkap: the worker behind a DATA_COMPLETE of the current commit, a resolve shard owner. */
+  private void recordWorker(Envelope envelope) {
+    UUID current = commitState.currentCommitId();
+    DataComplete dataComplete = (DataComplete) envelope.event().payload();
+    if (envelope.key() != null && current != null && current.equals(dataComplete.commitId())) {
+      answeredWorkers.add(envelope.key());
+    }
   }
 
   /** Which members never answered: a task with no records has no worker and never answers. */
@@ -462,6 +552,7 @@ class Coordinator extends Channel {
     long tablesStart = System.nanoTime();
     CommitPhases cycle = phases;
     commitMap.keySet().forEach(ref -> tableStage(ref.identifier(), "queued"));
+    List<String> workers = List.copyOf(answeredWorkers);
 
     try {
       Tasks.foreach(commitMap.entrySet())
@@ -470,7 +561,12 @@ class Coordinator extends Channel {
           .run(
               entry -> {
                 commitToTable(
-                    entry.getKey(), entry.getValue(), controlTopicOffsets(), validThroughTs, cycle);
+                    entry.getKey(),
+                    entry.getValue(),
+                    controlTopicOffsets(),
+                    validThroughTs,
+                    cycle,
+                    workers);
               });
     } finally {
       if (cycle != null) {
@@ -638,7 +734,8 @@ class Coordinator extends Channel {
       List<Envelope> envelopeList,
       Map<Integer, Long> controlTopicOffsets,
       OffsetDateTime validThroughTs,
-      CommitPhases cycle) {
+      CommitPhases cycle,
+      List<String> workers) {
     TableIdentifier tableIdentifier = tableReference.identifier();
     long start = System.nanoTime();
     tableStage(tableIdentifier, "load_table");
@@ -672,21 +769,71 @@ class Coordinator extends Channel {
             .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, Long::max));
     String offsetsJson = offsetsToJson(mergedOffsets);
 
-    List<DataWritten> payloads =
+    List<Envelope> freshEnvelopes =
         envelopeList.stream()
             .filter(
                 envelope -> {
                   Long minOffset = committedOffsets.get(envelope.partition());
                   return minOffset == null || envelope.offset() >= minOffset;
                 })
+            .collect(Collectors.toList());
+    List<DataWritten> payloads =
+        freshEnvelopes.stream()
             .map(envelope -> (DataWritten) envelope.event().payload())
             .collect(Collectors.toList());
+
+    // Streamkap (iceberg.control.commit.per-cycle-snapshots): DATA_WRITTEN of more than one commit
+    // (a failed commit retried, answers after a timeout, a replay after a coordinator restart)
+    // committed in one RowDelta share one sequence number, so an upsert's equality deletes miss the
+    // older cycle's rows and two versions of a key stay live. Commit each older cycle first, in the
+    // order the coordinator started them, each in its own snapshot.
+    boolean perCycle = config.commitPerCycleSnapshots();
+    boolean olderCommitted = false;
+    boolean anyDeletes = hasDeleteFiles(payloads);
+    // files of buffered cycles an earlier attempt or another coordinator already committed above
+    // the watermark, skipped per file; also with the flag off, so turning it off while an older
+    // cycle's snapshot is pending adds nothing twice (no snapshot above the watermark: no-op)
+    Set<String> committedLocations = Sets.newHashSet();
+    Set<String> bufferedCommitIds =
+        payloads.stream().map(p -> p.commitId().toString()).collect(Collectors.toSet());
+    Snapshot head = latestSnapshot(table, branch);
+    if (head != null) {
+      committedLocations.addAll(
+          addedLocationsAboveWatermark(
+              SnapshotUtil.ancestorsOf(head.snapshotId(), table::snapshot),
+              table.io(),
+              bufferedCommitIds));
+    }
+    boolean pendingAboveWatermark = !committedLocations.isEmpty();
+    if (perCycle) {
+      List<List<DataWritten>> cycles = cyclesOldestFirst(freshEnvelopes);
+      if (cycles.size() > 1 && anyDeletes) {
+        if (terminated) {
+          throw new ConnectException("Coordinator is terminated, commit aborted");
+        }
+        for (List<DataWritten> older : cycles.subList(0, cycles.size() - 1)) {
+          olderCommitted |=
+              commitOlderCycle(
+                  table,
+                  branch,
+                  tableIdentifier,
+                  older,
+                  committedOffsets,
+                  committedLocations,
+                  bufferedCommitIds);
+        }
+        payloads = cycles.get(cycles.size() - 1);
+      }
+    }
+    // equality deletes of older cycles (this attempt's or an earlier one's) still need resolving
+    boolean resolveOlder = olderCommitted || (perCycle && (anyDeletes || pendingAboveWatermark));
 
     List<DataFile> dataFiles =
         payloads.stream()
             .filter(payload -> payload.dataFiles() != null)
             .flatMap(payload -> payload.dataFiles().stream())
             .filter(dataFile -> dataFile.recordCount() > 0)
+            .filter(dataFile -> !committedLocations.contains(dataFile.location()))
             .filter(distinctByKey(ContentFile::location))
             .collect(Collectors.toList());
 
@@ -695,6 +842,7 @@ class Coordinator extends Channel {
             .filter(payload -> payload.deleteFiles() != null)
             .flatMap(payload -> payload.deleteFiles().stream())
             .filter(deleteFile -> deleteFile.recordCount() > 0)
+            .filter(deleteFile -> !committedLocations.contains(deleteFile.location()))
             .filter(distinctByKey(ContentFile::location))
             .collect(Collectors.toList());
 
@@ -703,7 +851,7 @@ class Coordinator extends Channel {
     }
 
     // DATA_WRITTEN events at control offsets below the table's committed ones were committed before
-    int staleEvents = envelopeList.size() - payloads.size();
+    int staleEvents = envelopeList.size() - freshEnvelopes.size();
     long loadedNanos = System.nanoTime();
     if (dataFiles.isEmpty() && deleteFiles.isEmpty()) {
       tableStage(tableIdentifier, "nothing_to_commit");
@@ -712,17 +860,28 @@ class Coordinator extends Channel {
           tableIdentifier,
           envelopeList.size(),
           staleEvents);
+      if (resolveOlder) {
+        resolveAndPublish(table, tableIdentifier, true, cycle, tableReference, workers);
+      }
     } else {
       String taskId = String.format("%s-%s", config.connectorName(), config.taskId());
       tableStage(tableIdentifier, "committing");
       // the offset validator runs once per commit attempt: attempts - 1 = retries after conflicts
       AtomicInteger attempts = new AtomicInteger();
+      SnapshotAncestryValidator validator =
+          perCycle
+              ? perCycleValidator(
+                  table,
+                  tableIdentifier,
+                  committedOffsets,
+                  attempts,
+                  dataFiles,
+                  deleteFiles,
+                  bufferedCommitIds)
+              : offsetValidator(tableIdentifier, committedOffsets, attempts);
       long commitStart = System.nanoTime();
       if (deleteFiles.isEmpty()) {
-        AppendFiles appendOp =
-            table
-                .newAppend()
-                .validateWith(offsetValidator(tableIdentifier, committedOffsets, attempts));
+        AppendFiles appendOp = table.newAppend().validateWith(validator);
         if (branch != null) {
           appendOp.toBranch(branch);
         }
@@ -735,10 +894,7 @@ class Coordinator extends Channel {
         dataFiles.forEach(appendOp::appendFile);
         appendOp.commit();
       } else {
-        RowDelta deltaOp =
-            table
-                .newRowDelta()
-                .validateWith(offsetValidator(tableIdentifier, committedOffsets, attempts));
+        RowDelta deltaOp = table.newRowDelta().validateWith(validator);
         if (branch != null) {
           deltaOp.toBranch(branch);
         }
@@ -765,7 +921,13 @@ class Coordinator extends Channel {
               (committedNanos - commitStart) / 1_000_000,
               attempts.get());
 
-      resolveAndPublish(table, tableIdentifier, !deleteFiles.isEmpty(), cycle);
+      resolveAndPublish(
+          table,
+          tableIdentifier,
+          !deleteFiles.isEmpty() || resolveOlder,
+          cycle,
+          tableReference,
+          workers);
 
       Long snapshotId = latestSnapshot(table, branch).snapshotId();
       Event event =
@@ -873,6 +1035,213 @@ class Coordinator extends Channel {
       return table.currentSnapshot();
     }
     return table.snapshot(branch);
+  }
+
+  /**
+   * Streamkap: the fresh DATA_WRITTEN payloads grouped by commit id, oldest cycle first, cycles
+   * without files dropped. Cycle age is when the coordinator started it (START_COMMIT, one clock,
+   * cycles minutes apart), not when an answer arrived: a lagging worker answers an old cycle late.
+   * Cycles whose START_COMMIT was never seen come first, ordered by their earliest answer.
+   */
+  private List<List<DataWritten>> cyclesOldestFirst(List<Envelope> envelopes) {
+    Map<UUID, List<DataWritten>> byCommit = Maps.newLinkedHashMap();
+    Map<UUID, OffsetDateTime> age = Maps.newHashMap();
+    for (Envelope envelope : envelopes) {
+      DataWritten payload = (DataWritten) envelope.event().payload();
+      byCommit.computeIfAbsent(payload.commitId(), id -> Lists.newArrayList()).add(payload);
+      age.merge(payload.commitId(), envelope.event().timestamp(), Coordinator::earlier);
+    }
+    byCommit
+        .keySet()
+        .forEach(
+            id -> {
+              OffsetDateTime started = commitState.startTimeOf(id);
+              if (started != null) {
+                age.put(id, started);
+              }
+            });
+    UUID current = commitState.currentCommitId();
+    // a START_COMMIT not seen came before the replay position or was cleared by a later success:
+    // older than every known one, so those cycles go first, ordered by their earliest answer
+    Comparator<UUID> order =
+        Comparator.<UUID, Boolean>comparing(id -> id.equals(current))
+            .thenComparing(id -> commitState.startTimeOf(id) != null)
+            .thenComparing(age::get, Comparator.nullsLast(Comparator.naturalOrder()));
+    return byCommit.keySet().stream()
+        .sorted(order)
+        .map(byCommit::get)
+        .filter(cycle -> hasDataFiles(cycle) || hasDeleteFiles(cycle))
+        .collect(Collectors.toList());
+  }
+
+  private static OffsetDateTime earlier(OffsetDateTime a, OffsetDateTime b) {
+    if (a == null) {
+      return b;
+    }
+    return b == null || a.isBefore(b) ? a : b;
+  }
+
+  private static boolean hasDataFiles(List<DataWritten> payloads) {
+    return payloads.stream()
+        .anyMatch(
+            p ->
+                p.dataFiles() != null && p.dataFiles().stream().anyMatch(f -> f.recordCount() > 0));
+  }
+
+  private static boolean hasDeleteFiles(List<DataWritten> payloads) {
+    return payloads.stream()
+        .anyMatch(
+            p ->
+                p.deleteFiles() != null
+                    && p.deleteFiles().stream().anyMatch(f -> f.recordCount() > 0));
+  }
+
+  /**
+   * Streamkap: locations of the data and delete files added by the snapshots above the newest one
+   * that carries the control-offset watermark and that belong to one of the buffered cycles: older
+   * cycles an earlier attempt (or another coordinator) committed since the last full commit. Reads
+   * manifests only of those snapshots, and walks at most 1000 snapshots when the watermark is
+   * missing (a table written by other writers, a renamed connector).
+   */
+  private Set<String> addedLocationsAboveWatermark(
+      Iterable<Snapshot> ancestry, FileIO io, Set<String> commitIds) {
+    Set<String> locations = Sets.newHashSet();
+    int walked = 0;
+    for (Snapshot snapshot : ancestry) {
+      if (snapshot == null
+          || snapshot.summary().containsKey(snapshotOffsetsProp)
+          || ++walked > 1000) {
+        break;
+      }
+      if (!commitIds.contains(snapshot.summary().get(COMMIT_ID_SNAPSHOT_PROP))) {
+        continue;
+      }
+      snapshot.addedDataFiles(io).forEach(file -> locations.add(file.location()));
+      snapshot.addedDeleteFiles(io).forEach(file -> locations.add(file.location()));
+    }
+    return locations;
+  }
+
+  /**
+   * Streamkap: the offset validator plus a check that no snapshot above the watermark already added
+   * one of these files, so a second coordinator committing the same older cycle fails instead of
+   * adding it twice.
+   */
+  private SnapshotAncestryValidator perCycleValidator(
+      Table table,
+      TableIdentifier tableIdentifier,
+      Map<Integer, Long> committedOffsets,
+      AtomicInteger attempts,
+      List<DataFile> dataFiles,
+      List<DeleteFile> deleteFiles,
+      Set<String> commitIds) {
+    SnapshotAncestryValidator offsets =
+        offsetValidator(tableIdentifier, committedOffsets, attempts);
+    Set<String> mine = Sets.newHashSet();
+    dataFiles.forEach(file -> mine.add(file.location()));
+    deleteFiles.forEach(file -> mine.add(file.location()));
+    return new SnapshotAncestryValidator() {
+      private String error;
+
+      @Override
+      public boolean validate(Iterable<Snapshot> baseSnapshots) {
+        if (!offsets.validate(baseSnapshots)) {
+          error = offsets.errorMessage();
+          return false;
+        }
+        Set<String> added = addedLocationsAboveWatermark(baseSnapshots, table.io(), commitIds);
+        added.retainAll(mine);
+        if (!added.isEmpty()) {
+          error =
+              String.format(
+                  Locale.ROOT,
+                  "Cannot commit to %s, %d file(s) already committed above the watermark, e.g. %s",
+                  tableIdentifier,
+                  added.size(),
+                  added.iterator().next());
+          return false;
+        }
+        return true;
+      }
+
+      @Override
+      public String errorMessage() {
+        return error;
+      }
+    };
+  }
+
+  /**
+   * Streamkap: commits one older cycle's files not yet in the table in its own snapshot, so it gets
+   * a lower sequence number than the newer cycles. It carries no control-offset watermark: the
+   * watermark moves only with the newest cycle's commit, so if a later step fails these envelopes
+   * come back on retry and {@link #addedLocationsAboveWatermark} filters out what landed.
+   *
+   * @return whether a snapshot was committed
+   */
+  private boolean commitOlderCycle(
+      Table table,
+      String branch,
+      TableIdentifier tableIdentifier,
+      List<DataWritten> cycle,
+      Map<Integer, Long> committedOffsets,
+      Set<String> committedLocations,
+      Set<String> commitIds) {
+    UUID commitId = cycle.get(0).commitId();
+    List<DataFile> dataFiles =
+        cycle.stream()
+            .filter(payload -> payload.dataFiles() != null)
+            .flatMap(payload -> payload.dataFiles().stream())
+            .filter(dataFile -> dataFile.recordCount() > 0)
+            .filter(dataFile -> !committedLocations.contains(dataFile.location()))
+            .filter(distinctByKey(ContentFile::location))
+            .collect(Collectors.toList());
+    List<DeleteFile> deleteFiles =
+        cycle.stream()
+            .filter(payload -> payload.deleteFiles() != null)
+            .flatMap(payload -> payload.deleteFiles().stream())
+            .filter(deleteFile -> deleteFile.recordCount() > 0)
+            .filter(deleteFile -> !committedLocations.contains(deleteFile.location()))
+            .filter(distinctByKey(ContentFile::location))
+            .collect(Collectors.toList());
+    if (dataFiles.isEmpty() && deleteFiles.isEmpty()) {
+      LOG.info(
+          "Older cycle {} already committed to table {}, nothing left to add",
+          commitId,
+          tableIdentifier);
+      return false;
+    }
+    RowDelta deltaOp =
+        table
+            .newRowDelta()
+            .validateWith(
+                perCycleValidator(
+                    table,
+                    tableIdentifier,
+                    committedOffsets,
+                    new AtomicInteger(),
+                    dataFiles,
+                    deleteFiles,
+                    commitIds));
+    if (branch != null) {
+      deltaOp.toBranch(branch);
+    }
+    deltaOp.set(COMMIT_ID_SNAPSHOT_PROP, commitId.toString());
+    deltaOp.set(
+        TASK_ID_SNAPSHOT_PROP, String.format("%s-%s", config.connectorName(), config.taskId()));
+    dataFiles.forEach(deltaOp::addRows);
+    deleteFiles.forEach(deltaOp::addDeletes);
+    deltaOp.commit();
+    dataFiles.forEach(file -> committedLocations.add(file.location()));
+    deleteFiles.forEach(file -> committedLocations.add(file.location()));
+    LOG.info(
+        "Committed older cycle {} to table {} on its own sequence number before commit {}: {} data and {} delete file(s)",
+        commitId,
+        tableIdentifier,
+        commitState.currentCommitId(),
+        dataFiles.size(),
+        deleteFiles.size());
+    return true;
   }
 
   private Map<Integer, Long> lastCommittedOffsetsForTable(Table table, String branch) {

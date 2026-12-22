@@ -113,7 +113,7 @@ public class TestStreamkapWriterCloseLatency {
 
   private static final String DB = "streamkap_close_it";
   private static final String CONTROL_TOPIC = "control-iceberg";
-  private static final String BOOTSTRAP_SERVERS = "localhost:29092";
+  private static final String BOOTSTRAP_SERVERS = TestContext.BOOTSTRAP_SERVERS;
   private static final LocalDate FIRST_DAY = LocalDate.of(2024, 1, 1);
   // one DATA_WRITTEN event lists every file of the commit (~2190 at 730 days): above 1 MB
   private static final int CONTROL_MAX_BYTES = 16 * 1024 * 1024;

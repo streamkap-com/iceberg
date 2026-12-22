@@ -27,8 +27,8 @@ services:
       - RUSTFS_SECRET_KEY=password
       - RUSTFS_OBS_LOG_STDOUT_ENABLED=true
     ports:
-      - 9000:9000
-      - 9001:9001
+      - ${ICEBERG_IT_S3_PORT:-9000}:9000
+      - ${ICEBERG_IT_S3_CONSOLE_PORT:-9001}:9001
     volumes:
       - data:/data
     healthcheck:
@@ -58,7 +58,7 @@ services:
         condition: service_completed_successfully
     hostname: iceberg
     ports:
-      - 8181:8181
+      - ${ICEBERG_IT_CATALOG_PORT:-8181}:8181
     environment:
       - AWS_REGION=us-east-1
       - CATALOG_WAREHOUSE=s3://bucket/warehouse/
@@ -73,11 +73,11 @@ services:
     image: confluentinc/cp-kafka:7.8.1
     hostname: kafka
     ports:
-      - 29092:29092
+      - ${ICEBERG_IT_KAFKA_PORT:-29092}:29092
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_LISTENERS: BROKER://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
-      KAFKA_ADVERTISED_LISTENERS: BROKER://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_ADVERTISED_LISTENERS: BROKER://kafka:9092,EXTERNAL://localhost:${ICEBERG_IT_KAFKA_PORT:-29092}
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: BROKER:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
@@ -98,11 +98,11 @@ services:
       - kafka
     hostname: connect
     ports:
-      - 8083:8083
+      - ${ICEBERG_IT_CONNECT_PORT:-8083}:8083
     volumes:
       # Streamkap: mount only the hive distribution, the one the connector image ships (installHiveDist);
       # two installs on one plugin path load IcebergSinkConnector from either, stale or not
-      - ../build/install/iceberg-kafka-connect-runtime-hive:/test/kafka-connect/iceberg-kafka-connect-runtime-hive
+      - ${ICEBERG_IT_CONNECTOR_DIST:-../build/install/iceberg-kafka-connect-runtime-hive}:/test/kafka-connect/iceberg-kafka-connect-runtime-hive
     environment:
       CONNECT_REST_ADVERTISED_HOST_NAME: localhost
       CONNECT_REST_PORT: 8083
@@ -133,7 +133,7 @@ services:
         condition: service_healthy
     hostname: toxiproxy
     ports:
-      - 8474:8474
+      - ${ICEBERG_IT_TOXIPROXY_PORT:-8474}:8474
 
   # Streamkap: local-only notebook (image built by hand, not published); opt in with
   # `docker compose --profile notebook up`, so the integration tests never pull it

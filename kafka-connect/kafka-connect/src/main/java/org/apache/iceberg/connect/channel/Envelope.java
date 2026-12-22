@@ -24,11 +24,18 @@ class Envelope {
   private final Event event;
   private final int partition;
   private final long offset;
+  // Streamkap: the control record's key, the sender channel's producer id
+  private final String key;
 
   Envelope(Event event, int partition, long offset) {
+    this(event, partition, offset, null);
+  }
+
+  Envelope(Event event, int partition, long offset, String key) {
     this.event = event;
     this.partition = partition;
     this.offset = offset;
+    this.key = key;
   }
 
   Event event() {
@@ -41,5 +48,10 @@ class Envelope {
 
   long offset() {
     return offset;
+  }
+
+  /** The sender's producer id (the record key), null when unknown. */
+  String key() {
+    return key;
   }
 }

@@ -92,6 +92,14 @@ public class Event implements IndexedRecord {
     return type;
   }
 
+  /**
+   * Streamkap: false for an event of a payload type this version does not know (written by a newer
+   * version); such an event has no type or payload and must be skipped.
+   */
+  public boolean isKnownType() {
+    return type != null && payload != null;
+  }
+
   public OffsetDateTime timestamp() {
     return timestamp;
   }
@@ -116,7 +124,12 @@ public class Event implements IndexedRecord {
         this.id = (UUID) v;
         return;
       case TYPE:
-        this.type = v == null ? null : PAYLOAD_TYPE_VALUES[(Integer) v];
+        // Streamkap: a type this version does not know (a newer writer's) decodes as null, and the
+        // channel skips the event, instead of failing the whole poll
+        this.type =
+            v == null || (Integer) v < 0 || (Integer) v >= PAYLOAD_TYPE_VALUES.length
+                ? null
+                : PAYLOAD_TYPE_VALUES[(Integer) v];
         return;
       case TIMESTAMP:
         this.timestamp = v == null ? null : DateTimeUtil.timestamptzFromMicros((Long) v);
@@ -125,7 +138,8 @@ public class Event implements IndexedRecord {
         this.groupId = v == null ? null : v.toString();
         return;
       case PAYLOAD:
-        this.payload = (Payload) v;
+        // Streamkap: an unknown payload class decodes as a generic Avro record: no payload
+        this.payload = v instanceof Payload ? (Payload) v : null;
         return;
       default:
         // ignore the object, it must be from a newer version of the format

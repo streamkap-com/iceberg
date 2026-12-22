@@ -29,7 +29,11 @@ public enum PayloadType {
   /** Maps to payload of type {@link CommitToTable} */
   COMMIT_TO_TABLE(3),
   /** Maps to payload of type {@link CommitComplete} */
-  COMMIT_COMPLETE(4);
+  COMMIT_COMPLETE(4),
+  /** Streamkap: maps to payload of type {@link ResolveRequest} */
+  RESOLVE_REQUEST(5),
+  /** Streamkap: maps to payload of type {@link Resolved} */
+  RESOLVED(6);
 
   private final int id;
 
