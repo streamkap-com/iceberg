@@ -46,6 +46,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.actions.RewriteFileGroup;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -679,6 +680,30 @@ public class TestTableCompactor {
     assertThat(table.snapshots()).hasSize(1);
     assertThat(table.currentSnapshot().snapshotId()).isEqualTo(headBefore);
     assertThat(countRecords()).isEqualTo(30);
+  }
+
+  @Test
+  public void testExpiryKeepsTheChainFromMainToTheWriteBranch() throws IOException {
+    upsertCommit(table, null, rows(0, 10), Map.of());
+    long mainHead = table.currentSnapshot().snapshotId();
+    table.manageSnapshots().createBranch("streamkap-ingest", mainHead).commit();
+    // three sink commits on the write branch whose resolves failed: main stays behind
+    upsertCommit(table, "streamkap-ingest", ImmutableList.of(row(1, "a2")), Map.of());
+    upsertCommit(table, "streamkap-ingest", ImmutableList.of(row(2, "b2")), Map.of());
+    upsertCommit(table, "streamkap-ingest", ImmutableList.of(row(3, "c2")), Map.of());
+    table.refresh();
+    long ingestHead = table.snapshot("streamkap-ingest").snapshotId();
+
+    TableCompactor compactor =
+        new TableCompactor(512 * 1024 * 1024, 100, 100, true, 1, 50_000, 1000, Long.MAX_VALUE);
+    compactor.expire(table, "streamkap-ingest");
+    table.refresh();
+
+    // main can still fast-forward along the write branch's ancestry
+    assertThat(SnapshotUtil.isAncestorOf(table, ingestHead, mainHead)).isTrue();
+    table.manageSnapshots().fastForwardBranch(SnapshotRef.MAIN_BRANCH, "streamkap-ingest").commit();
+    table.refresh();
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(ingestHead);
   }
 
   @Test
