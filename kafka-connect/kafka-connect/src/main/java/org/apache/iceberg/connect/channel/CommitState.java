@@ -19,6 +19,7 @@
 package org.apache.iceberg.connect.channel;
 
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,7 @@ import org.apache.iceberg.connect.events.DataWritten;
 import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.connect.events.TopicPartitionOffset;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
+import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,6 +47,8 @@ class CommitState {
   private volatile long startTime;
   private volatile UUID currentCommitId;
   private final IcebergSinkConfig config;
+  // Streamkap: when each commit was started (START_COMMIT), to order buffered cycles by age
+  private final Map<UUID, OffsetDateTime> startTimes = Maps.newHashMap();
 
   CommitState(IcebergSinkConfig config) {
     this.config = config;
@@ -126,6 +130,22 @@ class CommitState {
   void startNewCommit() {
     currentCommitId = UUID.randomUUID();
     startTime = System.currentTimeMillis();
+    if (config.commitPerCycleSnapshots()) {
+      startTimes.put(currentCommitId, OffsetDateTime.now(ZoneOffset.UTC));
+    }
+  }
+
+  /**
+   * Streamkap: a START_COMMIT seen on the control topic, this coordinator's or an earlier one's.
+   */
+  void recordStartCommit(UUID commitId, OffsetDateTime timestamp) {
+    if (commitId != null && timestamp != null) {
+      startTimes.merge(commitId, timestamp, (a, b) -> a.isBefore(b) ? a : b);
+    }
+  }
+
+  OffsetDateTime startTimeOf(UUID commitId) {
+    return startTimes.get(commitId);
   }
 
   void endCurrentCommit() {
@@ -135,6 +155,7 @@ class CommitState {
 
   void clearResponses() {
     commitBuffer.clear();
+    startTimes.keySet().removeIf(id -> !id.equals(currentCommitId));
   }
 
   boolean isCommitTimedOut() {

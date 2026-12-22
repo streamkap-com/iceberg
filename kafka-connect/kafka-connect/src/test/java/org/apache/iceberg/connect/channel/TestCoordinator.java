@@ -33,7 +33,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DataOperations;
@@ -59,6 +62,7 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
+import org.apache.iceberg.relocated.com.google.common.collect.Streams;
 import org.apache.iceberg.types.Types.StructType;
 import org.apache.kafka.clients.admin.MemberAssignment;
 import org.apache.kafka.clients.admin.MemberDescription;
@@ -324,6 +328,278 @@ public class TestCoordinator extends ChannelTestBase {
     consumer.addRecord(
         new ConsumerRecord<>(CTL_TOPIC_NAME, 0, firstOffset + 1, "key", AvroUtil.encode(complete)));
     coordinator.process();
+  }
+
+  @Test
+  public void testOlderCycleCommittedFirstOnItsOwnSequenceNumber() {
+    when(config.commitPerCycleSnapshots()).thenReturn(true);
+    UUID olderId = UUID.randomUUID();
+    DataFile olderData = EventTestUtil.createDataFile("data-older.parquet");
+    DataFile currentData = EventTestUtil.createDataFile("data-current.parquet");
+    UUID commitId =
+        coordinatorTestWithEvents(
+            current ->
+                ImmutableList.of(
+                    dataWritten(olderId, olderData, "eq-older.parquet"),
+                    dataWritten(current, currentData, "eq-current.parquet")));
+
+    List<Snapshot> snapshots = ImmutableList.copyOf(table.snapshots());
+    assertThat(snapshots).hasSize(2);
+    Snapshot older = snapshots.get(0);
+    Snapshot current = snapshots.get(1);
+
+    // the older cycle: its own snapshot, no watermark, so a failed attempt re-reads its envelopes
+    assertThat(older.summary())
+        .containsEntry(COMMIT_ID_SNAPSHOT_PROP, olderId.toString())
+        .doesNotContainKey(OFFSETS_SNAPSHOT_PROP);
+    assertThat(locations(older)).containsExactly(olderData.location());
+
+    assertThat(current.summary())
+        .containsEntry(COMMIT_ID_SNAPSHOT_PROP, commitId.toString())
+        .containsEntry(OFFSETS_SNAPSHOT_PROP, "{\"0\":4}");
+    assertThat(locations(current)).containsExactly(currentData.location());
+    // the current cycle's equality deletes now apply to the older cycle's rows
+    assertThat(current.sequenceNumber()).isGreaterThan(older.sequenceNumber());
+  }
+
+  @Test
+  public void testPerCycleSnapshotsOffCommitsAllCyclesInOneSnapshot() {
+    UUID olderId = UUID.randomUUID();
+    coordinatorTestWithEvents(
+        current ->
+            ImmutableList.of(
+                dataWritten(
+                    olderId, EventTestUtil.createDataFile("data-a.parquet"), "eq-a.parquet"),
+                dataWritten(
+                    current, EventTestUtil.createDataFile("data-b.parquet"), "eq-b.parquet")));
+
+    List<Snapshot> snapshots = ImmutableList.copyOf(table.snapshots());
+    assertThat(snapshots).hasSize(1);
+    assertThat(locations(snapshots.get(0)))
+        .containsExactlyInAnyOrder("data-a.parquet", "data-b.parquet");
+  }
+
+  @Test
+  public void testCyclesOrderedByStartCommitNotByAnswerTime() throws InterruptedException {
+    when(config.commitPerCycleSnapshots()).thenReturn(true);
+    UUID oldest = UUID.randomUUID();
+    UUID middle = UUID.randomUUID();
+    // START_COMMIT of the oldest cycle first, then the middle one
+    Event startOldest = new Event(config.connectGroupId(), new StartCommit(oldest));
+    // event timestamps are in micros: keep the two START_COMMITs apart
+    Thread.sleep(5);
+    Event startMiddle = new Event(config.connectGroupId(), new StartCommit(middle));
+    coordinatorTestWithEvents(
+        current ->
+            ImmutableList.of(
+                startOldest,
+                startMiddle,
+                // the middle cycle answers before a lagging worker answers the oldest one
+                dataWritten(
+                    middle, EventTestUtil.createDataFile("data-middle.parquet"), "eq-m.parquet"),
+                dataWritten(
+                    oldest, EventTestUtil.createDataFile("data-oldest.parquet"), "eq-o.parquet"),
+                dataWritten(
+                    current,
+                    EventTestUtil.createDataFile("data-current.parquet"),
+                    "eq-c.parquet")));
+
+    List<Snapshot> snapshots = ImmutableList.copyOf(table.snapshots());
+    assertThat(snapshots).hasSize(3);
+    assertThat(locations(snapshots.get(0))).containsExactly("data-oldest.parquet");
+    assertThat(locations(snapshots.get(1))).containsExactly("data-middle.parquet");
+    assertThat(locations(snapshots.get(2))).containsExactly("data-current.parquet");
+  }
+
+  @Test
+  public void testOlderCycleFilesAnEarlierAttemptCommittedAreSkippedPerFile() {
+    when(config.commitPerCycleSnapshots()).thenReturn(true);
+    UUID olderId = UUID.randomUUID();
+    DataFile workerA = EventTestUtil.createDataFile("data-worker-a.parquet");
+    // an earlier attempt committed worker A's answer for the older cycle, then failed before the
+    // watermark commit; worker C's answer for the same cycle arrived only afterwards
+    table.newRowDelta().addRows(workerA).set(COMMIT_ID_SNAPSHOT_PROP, olderId.toString()).commit();
+
+    DataFile workerC = EventTestUtil.createDataFile("data-worker-c.parquet");
+    DataFile currentData = EventTestUtil.createDataFile("data-current.parquet");
+    coordinatorTestWithEvents(
+        current ->
+            ImmutableList.of(
+                dataWritten(olderId, workerA, "eq-a.parquet"),
+                dataWritten(olderId, workerC, "eq-c.parquet"),
+                dataWritten(current, currentData, "eq-current.parquet")));
+
+    table.refresh();
+    List<Snapshot> snapshots = ImmutableList.copyOf(table.snapshots());
+    assertThat(snapshots).hasSize(3);
+    // worker A's files were already there; eq-a.parquet was not, so it lands with worker C
+    assertThat(locations(snapshots.get(1))).containsExactly("data-worker-c.parquet");
+    assertThat(locations(snapshots.get(2))).containsExactly("data-current.parquet");
+  }
+
+  @Test
+  public void testOlderCycleAlreadyCommittedByAnEarlierAttemptIsSkipped() {
+    when(config.commitPerCycleSnapshots()).thenReturn(true);
+    UUID olderId = UUID.randomUUID();
+    DataFile olderData = EventTestUtil.createDataFile("data-older.parquet");
+    DeleteFile olderDeletes = EventTestUtil.createDeleteFile("eq-older.parquet");
+    table
+        .newRowDelta()
+        .addRows(olderData)
+        .addDeletes(olderDeletes)
+        .set(COMMIT_ID_SNAPSHOT_PROP, olderId.toString())
+        .commit();
+
+    DataFile currentData = EventTestUtil.createDataFile("data-current.parquet");
+    coordinatorTestWithEvents(
+        current ->
+            ImmutableList.of(
+                new Event(
+                    config.connectGroupId(),
+                    new DataWritten(
+                        StructType.of(),
+                        olderId,
+                        TableReference.of("catalog", TableIdentifier.of("db", "tbl"), null),
+                        ImmutableList.of(olderData),
+                        ImmutableList.of(olderDeletes))),
+                dataWritten(current, currentData, "eq-current.parquet")));
+
+    table.refresh();
+    List<Snapshot> snapshots = ImmutableList.copyOf(table.snapshots());
+    assertThat(snapshots).hasSize(2);
+    assertThat(locations(snapshots.get(1))).containsExactly(currentData.location());
+  }
+
+  @Test
+  public void testCycleWithUnseenStartCommitIsOlderThanSeenOnes() {
+    when(config.commitPerCycleSnapshots()).thenReturn(true);
+    UUID unseen = UUID.randomUUID();
+    UUID seen = UUID.randomUUID();
+    Event startSeen = new Event(config.connectGroupId(), new StartCommit(seen));
+    coordinatorTestWithEvents(
+        current ->
+            ImmutableList.of(
+                startSeen,
+                dataWritten(
+                    seen, EventTestUtil.createDataFile("data-seen.parquet"), "eq-s.parquet"),
+                // its START_COMMIT came before the replay position; it answers last
+                dataWritten(
+                    unseen, EventTestUtil.createDataFile("data-unseen.parquet"), "eq-u.parquet"),
+                dataWritten(
+                    current,
+                    EventTestUtil.createDataFile("data-current.parquet"),
+                    "eq-c.parquet")));
+
+    List<Snapshot> snapshots = ImmutableList.copyOf(table.snapshots());
+    assertThat(snapshots).hasSize(3);
+    assertThat(locations(snapshots.get(0))).containsExactly("data-unseen.parquet");
+    assertThat(locations(snapshots.get(1))).containsExactly("data-seen.parquet");
+    assertThat(locations(snapshots.get(2))).containsExactly("data-current.parquet");
+  }
+
+  @Test
+  public void testSingleOlderCycleACoordinatorAlreadyCommittedIsNotAddedTwice() {
+    when(config.commitPerCycleSnapshots()).thenReturn(true);
+    UUID olderId = UUID.randomUUID();
+    DataFile olderData = EventTestUtil.createDataFile("data-older.parquet");
+    DeleteFile olderDeletes = EventTestUtil.createDeleteFile("eq-older.parquet");
+    // another coordinator committed the older cycle (no watermark); this one has only that cycle
+    table
+        .newRowDelta()
+        .addRows(olderData)
+        .addDeletes(olderDeletes)
+        .set(COMMIT_ID_SNAPSHOT_PROP, olderId.toString())
+        .commit();
+
+    coordinatorTestWithEvents(
+        current ->
+            ImmutableList.of(
+                new Event(
+                    config.connectGroupId(),
+                    new DataWritten(
+                        StructType.of(),
+                        olderId,
+                        TableReference.of("catalog", TableIdentifier.of("db", "tbl"), null),
+                        ImmutableList.of(olderData),
+                        ImmutableList.of(olderDeletes)))));
+
+    table.refresh();
+    assertThat(ImmutableList.copyOf(table.snapshots())).hasSize(1);
+  }
+
+  @Test
+  public void testFlagOffSkipsFilesOfAPendingOlderCycleSnapshot() {
+    UUID olderId = UUID.randomUUID();
+    DataFile olderData = EventTestUtil.createDataFile("data-older.parquet");
+    // committed while the flag was on; the final commit failed, then the flag was turned off
+    table
+        .newRowDelta()
+        .addRows(olderData)
+        .set(COMMIT_ID_SNAPSHOT_PROP, olderId.toString())
+        .commit();
+
+    DataFile currentData = EventTestUtil.createDataFile("data-current.parquet");
+    coordinatorTestWithEvents(
+        current ->
+            ImmutableList.of(
+                dataWritten(olderId, olderData, "eq-older.parquet"),
+                dataWritten(current, currentData, "eq-current.parquet")));
+
+    table.refresh();
+    List<Snapshot> snapshots = ImmutableList.copyOf(table.snapshots());
+    assertThat(snapshots).hasSize(2);
+    assertThat(locations(snapshots.get(1))).containsExactly(currentData.location());
+  }
+
+  private Event dataWritten(UUID commitId, DataFile dataFile, String deletePath) {
+    return new Event(
+        config.connectGroupId(),
+        new DataWritten(
+            StructType.of(),
+            commitId,
+            TableReference.of("catalog", TableIdentifier.of("db", "tbl"), null),
+            ImmutableList.of(dataFile),
+            ImmutableList.of(EventTestUtil.createDeleteFile(deletePath))));
+  }
+
+  private List<String> locations(Snapshot snapshot) {
+    return Streams.stream(snapshot.addedDataFiles(table.io()))
+        .map(ContentFile::location)
+        .collect(Collectors.toList());
+  }
+
+  /** Starts a commit, then feeds the events built for its commit id and a DATA_COMPLETE. */
+  private UUID coordinatorTestWithEvents(Function<UUID, List<Event>> events) {
+    when(config.commitIntervalMs()).thenReturn(0);
+    when(config.commitTimeoutMs()).thenReturn(Integer.MAX_VALUE);
+
+    SinkTaskContext context = mock(SinkTaskContext.class);
+    Coordinator coordinator =
+        new Coordinator(catalog, config, ImmutableList.of(), clientFactory, context);
+    lastCoordinator = coordinator;
+    coordinator.start();
+    initConsumer();
+
+    coordinator.process();
+    UUID commitId =
+        ((StartCommit) AvroUtil.decode(producer.history().get(0).value()).payload()).commitId();
+
+    long offset = 1;
+    for (Event event : events.apply(commitId)) {
+      consumer.addRecord(
+          new ConsumerRecord<>(CTL_TOPIC_NAME, 0, offset++, "key", AvroUtil.encode(event)));
+    }
+    Event commitReady =
+        new Event(
+            config.connectGroupId(),
+            new DataComplete(
+                commitId,
+                ImmutableList.of(new TopicPartitionOffset("topic", 1, 1L, EventTestUtil.now()))));
+    consumer.addRecord(
+        new ConsumerRecord<>(CTL_TOPIC_NAME, 0, offset, "key", AvroUtil.encode(commitReady)));
+
+    coordinator.process();
+    return commitId;
   }
 
   @Test
