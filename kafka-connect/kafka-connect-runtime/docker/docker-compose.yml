@@ -97,6 +97,8 @@ services:
     depends_on:
       - kafka
     hostname: connect
+    # Streamkap: the stress IT sizes this from its Connect heap (default: effectively none)
+    mem_limit: ${ICEBERG_IT_CONNECT_MEM_LIMIT:-64g}
     ports:
       - ${ICEBERG_IT_CONNECT_PORT:-8083}:8083
     volumes:

@@ -238,7 +238,8 @@ project(':iceberg-kafka-connect:iceberg-kafka-connect-runtime') {
     testClassesDirs = sourceSets.integration.output.classesDirs
     classpath = sourceSets.integration.runtimeClasspath
     jvmArgs += project.property('extraJvmArgs')
-    maxHeapSize = "2g"
+    // STRESS_TEST_JVM_HEAP: the test JVM reads the whole table back (default 2g)
+    maxHeapSize = System.getenv('STRESS_TEST_JVM_HEAP') ?: "2g"
     environment System.getenv().findAll { it.key.startsWith('STRESS_') || it.key.startsWith('ICEBERG_IT_') }
     testLogging {
       events "started", "passed", "skipped", "failed"

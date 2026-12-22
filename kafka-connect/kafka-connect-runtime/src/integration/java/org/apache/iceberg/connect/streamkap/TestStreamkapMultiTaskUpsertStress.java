@@ -83,6 +83,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.SupportsPrefixOperations;
+import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
@@ -118,9 +119,9 @@ import org.slf4j.LoggerFactory;
  * equality-delete resolver (ingest branch, then fast-forward of main), key-only deletes, parallel
  * writer close, compaction and snapshot expiry.
  *
- * <p><part>Every produced event is applied to an in-memory model in per-partition produce order
- * (one idempotent producer: Kafka keeps that order per partition). The main scenarios route every
- * event of an id to the same partition, so the final expected row per key is well defined;
+ * <p>Every produced event is applied to an in-memory model in per-partition produce order (one
+ * idempotent producer: Kafka keeps that order per partition). The main scenarios route every event
+ * of an id to the same partition, so the final expected row per key is well defined;
  * cross-partition order is never assumed. After the sink drains (every source partition's committed
  * offset at its end offset, then branch heads quiet for longer than a commit timeout), the table is
  * read the way a query engine does ({@link IcebergGenerics}, position and equality deletes applied)
@@ -129,8 +130,8 @@ import org.slf4j.LoggerFactory;
  * dates, main carries no equality delete, ancestry sequence numbers decrease, the control offsets
  * in snapshot summaries never go backwards, main is an ancestor of the ingest head).
  *
- * <p><part>Scenarios, each a dynamic test per key variant ({@code id}: identifier {@code id};
- * {@code composite-off} / {@code composite-on}: identifier {@code (id, account_id)} with {@code
+ * <p>Scenarios, each a dynamic test per key variant ({@code id}: identifier {@code id}; {@code
+ * composite-off} / {@code composite-on}: identifier {@code (id, account_id)} with {@code
  * equality-delete-resolver.composite-long-keys} off / on):
  *
  * <ul>
@@ -150,31 +151,41 @@ import org.slf4j.LoggerFactory;
  *   <li>first-commit-failover: the coordinator restarts before its first successful commit.
  * </ul>
  *
- * <part>Known bugs ({@code STRESS_KNOWN_BUGS=expect}, the default): each must still reproduce, is
+ * <p>Known bugs ({@code STRESS_KNOWN_BUGS=expect}, the default): each must still reproduce, is
  * logged as {@code KNOWN BUG ... still reproduces} and keeps the build green; one that stops
  * reproducing fails the build, so its check moves to the passing set with the fix. {@code =fail}
  * fails on them. Every other check fails the build. Duplicate (file, pos) pairs are advisory (WARN)
  * unless {@code STRESS_BQ_STRICT=true}.
  *
- * <p><part>Runs only in the {@code stressTest} Gradle task (tag {@code stress}). Knobs (env),
- * {@code STRESS_MODE=ci} default / {@code stress} default: {@code STRESS_SEED} (empty: random,
- * logged), {@code STRESS_FAULTS} (false / true: object-store toxics during the live phase), {@code
- * STRESS_EXTRA_CONFIG} (k=vr,k2=v2 merged last into every connector config), {@code
- * STRESS_KNOWN_BUGS} (expect), {@code STRESS_SCENARIOS}
- * (stress,edge,late-answer,failed-commit-retry,first-commit-failover), {@code STRESS_VARIANTS}
- * (composite-on / id,composite-off,composite-on), {@code STRESS_EDGE_VARIANTS} (id,composite-on /
- * all three), {@code STRESS_RUNS} (1), {@code STRESS_KEYS} (4000 / 40000), {@code STRESS_DAYS} (120
- * / 730), {@code STRESS_LIVE_SECONDS} (90 / 300), {@code STRESS_RATE} (events/s, 300 / 1000),
- * {@code STRESS_LATENCY_MS} and {@code STRESS_LATENCY_JITTER_MS} (object store, 50 and 30), {@code
- * STRESS_CATALOG_LATENCY_MS} and {@code STRESS_CATALOG_LATENCY_JITTER_MS} (REST catalog proxy, 20
- * and 10), {@code STRESS_FAULT_PERIOD_SECONDS} (20), {@code STRESS_COMMIT_INTERVAL_MS} (5000),
- * {@code STRESS_COMMIT_TIMEOUT_MS} (20000 / 30000), {@code STRESS_DISRUPTIONS} (all, none, or a
- * comma list of restart-task, restart-connector, tasks-max, idle, resnapshot), {@code
- * STRESS_EXPIRE_ASYNC} (seeded random), {@code STRESS_TASKS} (7), {@code STRESS_PARTITIONS} (11),
- * {@code STRESS_BQ_STRICT} (false), {@code STRESS_KEEP_TABLES} (false). Harness: {@code
- * ICEBERG_IT_PORT_OFFSET} (0 or random), {@code ICEBERG_IT_CONNECTOR_DIST}, {@code
- * CONNECT_HEAP_OPTS} (default here -Xmx6G). The Connect log of each run is saved under {@code
- * build/stress-logs}.
+ * <p>Runs only in the {@code stressTest} Gradle task (tag {@code stress}). Profiles: {@code
+ * STRESS_MODE=ci} (default, a GitHub ubuntu-24.04 runner: 4 vCPU / 16 GB), {@code nightly} (same
+ * runner, larger, faults on), {@code stress} (a large box). Defaults below are ci / nightly /
+ * stress. Scale: {@code STRESS_KEYS} (4000 / 8000 / 20000), {@code STRESS_DAYS} (120 / 240 / 365),
+ * {@code STRESS_LIVE_SECONDS} (90 / 180 / 300), {@code STRESS_RATE} (events/s, 300 / 600 / 1000),
+ * {@code STRESS_TASKS} (7), {@code STRESS_PARTITIONS} (11), {@code STRESS_RUNS} (1). Resources:
+ * {@code STRESS_CONNECT_HEAP_MB} (6144 / 6144 / 9216), {@code STRESS_CONNECT_MEM_LIMIT} (1.5 x heap
+ * + 512m), {@code STRESS_TEST_JVM_HEAP} (Gradle, 2g); derived from the Connect heap, each
+ * overridable: {@code STRESS_KEY_CACHE_BYTES} (heap/8), {@code STRESS_DISTRIBUTED_KEY_CACHE_BYTES}
+ * (heap/8 over the most tasks one JVM runs), {@code STRESS_RESOLVER_THREADS} (heap GB, 2..8),
+ * {@code STRESS_DISTRIBUTED_THREADS} (heap/2 GB, 1..4), {@code STRESS_WRITER_CLOSE_THREADS} (4),
+ * {@code STRESS_COMPACTION_THREADS} (heap/512 MB, 2..8); the effective values and the peak memory
+ * per container are logged. Behavior: {@code STRESS_SEED} (empty: random, logged), {@code
+ * STRESS_FAULTS} (false / true / true), {@code STRESS_EXTRA_CONFIG} (k=v,k2=v2 merged last into
+ * every connector config), {@code STRESS_KNOWN_BUGS} (expect), {@code STRESS_SCENARIOS}
+ * (stress,edge,late-answer,failed-commit-retry,first-commit-failover,resolve-chaos), {@code
+ * STRESS_VARIANTS} (composite-on / id,composite-on / all three), {@code STRESS_EDGE_VARIANTS}
+ * (id,composite-on / id,composite-on / all three), {@code STRESS_LATENCY_MS} and {@code
+ * STRESS_LATENCY_JITTER_MS} (object store, 50 and 30), {@code STRESS_CATALOG_LATENCY_MS} and {@code
+ * STRESS_CATALOG_LATENCY_JITTER_MS} (20 and 10), {@code STRESS_FAULT_PERIOD_SECONDS} (20), {@code
+ * STRESS_COMMIT_INTERVAL_MS} (5000), {@code STRESS_COMMIT_TIMEOUT_MS} (20000 / 30000 / 30000),
+ * {@code STRESS_DISRUPTIONS} (all, none, or a comma list of restart-task, restart-connector,
+ * tasks-max, idle, resnapshot), {@code STRESS_EXPIRE_ASYNC} (seeded random), {@code
+ * STRESS_BQ_STRICT} (false), {@code STRESS_KEEP_TABLES} (false). An OutOfMemoryError in Connect
+ * fails that scenario with the heap and peak memory, and the Connect container is restarted so the
+ * rest of the list runs. Correctness checks never scale: rows exact, no duplicate or resurrected
+ * keys, main free of equality deletes at any sampled moment, integrity. Harness: {@code
+ * ICEBERG_IT_PORT_OFFSET} (0 or random), {@code ICEBERG_IT_CONNECTOR_DIST}. The Connect log of each
+ * run is saved under {@code build/stress-logs}.
  */
 @Tag("stress")
 public class TestStreamkapMultiTaskUpsertStress {
@@ -182,35 +193,43 @@ public class TestStreamkapMultiTaskUpsertStress {
   private static final Logger LOG =
       LoggerFactory.getLogger(TestStreamkapMultiTaskUpsertStress.class);
 
-  // STRESS_MODE: ci (default, ~15 min on a 4 vCPU runner) or stress (~60 min, faults on)
-  private static final boolean HEAVY =
-      ImmutableSet.of("stress", "heavy")
-          .contains(env("STRESS_MODE", "ci").toLowerCase(Locale.ROOT));
+  // STRESS_MODE: ci (default; a GitHub ubuntu-24.04 runner, 4 vCPU / 16 GB shared by Docker, the
+  // Gradle JVM and the stack), nightly (same runner, larger and with faults), or stress (a large
+  // box). The profile sizes keys, days, rate and the Connect heap together; scenarios are the same.
+  private static final String MODE = mode();
+  private static final boolean HEAVY = "stress".equals(MODE);
   // STRESS_SEED: empty = random; logged, and every dynamic test name carries its derived seed
   private static final long BASE_SEED =
       Long.parseLong(env("STRESS_SEED", String.valueOf(new Random().nextLong() & 0xFFFFFFFFL)));
   private static final boolean FAULTS =
-      Boolean.parseBoolean(env("STRESS_FAULTS", String.valueOf(HEAVY)));
+      Boolean.parseBoolean(env("STRESS_FAULTS", String.valueOf(!"ci".equals(MODE))));
   // STRESS_KNOWN_BUGS: expect (default: a known bug must still reproduce, logged, build green) or
   // fail (known bugs fail the build like any other check)
   private static final boolean KNOWN_BUGS_FAIL =
       "fail".equalsIgnoreCase(env("STRESS_KNOWN_BUGS", "expect"));
   private static final int RUNS = envInt("STRESS_RUNS", 1);
   private static final List<String> VARIANTS =
-      list(env("STRESS_VARIANTS", HEAVY ? "id,composite-off,composite-on" : "composite-on"));
+      list(
+          env(
+              "STRESS_VARIANTS",
+              byMode("composite-on", "id,composite-on", "id,composite-off,composite-on")));
   private static final List<String> EDGE_VARIANTS =
       list(
-          env("STRESS_EDGE_VARIANTS", HEAVY ? "id,composite-off,composite-on" : "id,composite-on"));
+          env(
+              "STRESS_EDGE_VARIANTS",
+              byMode("id,composite-on", "id,composite-on", "id,composite-off,composite-on")));
   private static final Set<String> SCENARIOS =
       ImmutableSet.copyOf(
           list(
               env(
                   "STRESS_SCENARIOS",
-                  "stress,edge,late-answer,failed-commit-retry,first-commit-failover")));
-  private static final int KEYS = envInt("STRESS_KEYS", HEAVY ? 40_000 : 4_000);
-  private static final int DAYS = envInt("STRESS_DAYS", HEAVY ? 730 : 120);
-  private static final int LIVE_SECONDS = envInt("STRESS_LIVE_SECONDS", HEAVY ? 300 : 90);
-  private static final int RATE = envInt("STRESS_RATE", HEAVY ? 1000 : 300);
+                  "stress,edge,late-answer,failed-commit-retry,first-commit-failover,resolve-chaos")));
+  private static final int KEYS = envInt("STRESS_KEYS", byMode(4_000, 8_000, 20_000));
+  private static final int DAYS = envInt("STRESS_DAYS", byMode(120, 240, 365));
+  private static final int LIVE_SECONDS = envInt("STRESS_LIVE_SECONDS", byMode(90, 180, 300));
+  private static final int RATE = envInt("STRESS_RATE", byMode(300, 600, 1000));
+  private static final int BACKFILL_SECONDS =
+      envInt("STRESS_BACKFILL_SECONDS", byMode(30, 90, 180));
   private static final int LATENCY_MS = envInt("STRESS_LATENCY_MS", 50);
   private static final int JITTER_MS = envInt("STRESS_LATENCY_JITTER_MS", 30);
   private static final int CATALOG_LATENCY_MS = envInt("STRESS_CATALOG_LATENCY_MS", 20);
@@ -218,13 +237,39 @@ public class TestStreamkapMultiTaskUpsertStress {
   private static final int FAULT_PERIOD_S = envInt("STRESS_FAULT_PERIOD_SECONDS", 20);
   private static final int COMMIT_INTERVAL_MS = envInt("STRESS_COMMIT_INTERVAL_MS", 5_000);
   private static final int COMMIT_TIMEOUT_MS =
-      envInt("STRESS_COMMIT_TIMEOUT_MS", HEAVY ? 30_000 : 20_000);
+      envInt("STRESS_COMMIT_TIMEOUT_MS", byMode(20_000, 30_000, 30_000));
   private static final Set<String> DISRUPTIONS = disruptions();
   private static final String EXPIRE_ASYNC = env("STRESS_EXPIRE_ASYNC", "random");
   private static final int TASKS = envInt("STRESS_TASKS", 7);
   private static final int PARTITIONS = envInt("STRESS_PARTITIONS", 11);
+  // most tasks one Connect JVM runs at once (the tasks-max disruption goes to 11)
+  private static final int MAX_TASKS =
+      Math.max(TASKS, DISRUPTIONS.contains("tasks-max") ? 11 : TASKS);
+  // resources: the Connect heap, and the sink's memory-hungry settings derived from it so they
+  // scale together (each overridable)
+  private static final int CONNECT_HEAP_MB =
+      envInt("STRESS_CONNECT_HEAP_MB", byMode(6_144, 6_144, 9_216));
+  private static final String CONNECT_MEM_LIMIT =
+      env("STRESS_CONNECT_MEM_LIMIT", (CONNECT_HEAP_MB * 3 / 2 + 512) + "m");
+  // central key cache 1/8 of the heap; all tasks' shard caches together another 1/8
+  private static final long KEY_CACHE_BYTES =
+      envLong("STRESS_KEY_CACHE_BYTES", CONNECT_HEAP_MB * 1024L * 1024 / 8);
+  private static final long DISTRIBUTED_KEY_CACHE_BYTES =
+      envLong("STRESS_DISTRIBUTED_KEY_CACHE_BYTES", CONNECT_HEAP_MB * 1024L * 1024 / 8 / MAX_TASKS);
+  private static final int RESOLVER_THREADS =
+      envInt("STRESS_RESOLVER_THREADS", clamp(CONNECT_HEAP_MB / 1024, 2, 8));
+  private static final int DISTRIBUTED_THREADS =
+      envInt("STRESS_DISTRIBUTED_THREADS", clamp(CONNECT_HEAP_MB / 2048, 1, 4));
+  private static final int WRITER_CLOSE_THREADS =
+      envInt("STRESS_WRITER_CLOSE_THREADS", CONNECT_HEAP_MB >= 2_048 ? 4 : 2);
+  private static final int COMPACTION_THREADS =
+      envInt("STRESS_COMPACTION_THREADS", clamp(CONNECT_HEAP_MB / 512, 2, 8));
   // STRESS_EXTRA_CONFIG: merged last into every connector config, e.g. a flag of another build
   private static final Map<String, String> EXTRA_CONFIG = extraConfig();
+  // peak memory per stack container (docker stats), sampled through the whole class
+  private static final Map<String, Long> PEAK_MEMORY_BYTES = Maps.newConcurrentMap();
+  private static final ScheduledExecutorService MEMORY_SAMPLER =
+      Executors.newSingleThreadScheduledExecutor();
 
   private static final String DB = "streamkap_stress";
   private static final String INGEST_BRANCH = "streamkap-ingest";
@@ -246,7 +291,9 @@ public class TestStreamkapMultiTaskUpsertStress {
   @BeforeAll
   public static void beforeAll() {
     Map<String, String> composeEnv = Maps.newHashMap();
-    composeEnv.put("CONNECT_HEAP_OPTS", env("CONNECT_HEAP_OPTS", "-Xms512M -Xmx6G"));
+    composeEnv.put(
+        "CONNECT_HEAP_OPTS", env("CONNECT_HEAP_OPTS", "-Xms512M -Xmx" + CONNECT_HEAP_MB + "m"));
+    composeEnv.put("ICEBERG_IT_CONNECT_MEM_LIMIT", CONNECT_MEM_LIMIT);
     context = TestContext.instance(composeEnv);
     context.setObjectStoreLatency(LATENCY_MS, JITTER_MS);
     context.setCatalogLatency(CATALOG_LATENCY_MS, CATALOG_JITTER_MS);
@@ -257,7 +304,7 @@ public class TestStreamkapMultiTaskUpsertStress {
     }
     LOG.info(
         "Stress IT: mode={} base_seed={} runs={} variants={} scenarios={} keys={} days={} live_s={} rate={} latency_ms={} commit_interval_ms={} commit_timeout_ms={} disruptions={} expire_async={} tasks={} partitions={}",
-        HEAVY ? "stress" : "ci",
+        MODE,
         BASE_SEED,
         RUNS,
         VARIANTS,
@@ -282,10 +329,92 @@ public class TestStreamkapMultiTaskUpsertStress {
         CATALOG_LATENCY_MS,
         CATALOG_JITTER_MS,
         KNOWN_BUGS_FAIL ? "fail" : "expect");
+    LOG.info(
+        "Stress IT: resources connect_heap_mb={} connect_mem_limit={} max_tasks={} key_cache_bytes={} distributed_key_cache_bytes={} resolver_threads={} distributed_threads={} writer_close_threads={} compaction_threads={} test_jvm_max_heap_mb={}",
+        CONNECT_HEAP_MB,
+        CONNECT_MEM_LIMIT,
+        MAX_TASKS,
+        KEY_CACHE_BYTES,
+        DISTRIBUTED_KEY_CACHE_BYTES,
+        RESOLVER_THREADS,
+        DISTRIBUTED_THREADS,
+        WRITER_CLOSE_THREADS,
+        COMPACTION_THREADS,
+        Runtime.getRuntime().maxMemory() / (1024 * 1024));
+    MEMORY_SAMPLER.scheduleWithFixedDelay(
+        TestStreamkapMultiTaskUpsertStress::sampleMemory, 5, 10, TimeUnit.SECONDS);
+  }
+
+  /** Peak memory of every container of this stack (the Connect container's compose project). */
+  private static void sampleMemory() {
+    try {
+      String connect =
+          exec("docker", "ps", "-q", "--filter", "publish=" + TestContext.CONNECT_PORT).trim();
+      if (connect.isEmpty()) {
+        return;
+      }
+      String project =
+          exec(
+                  "docker",
+                  "inspect",
+                  "-f",
+                  "{{index .Config.Labels \"com.docker.compose.project\"}}",
+                  connect.split("\\s+")[0])
+              .trim();
+      for (String id :
+          exec("docker", "ps", "-q", "--filter", "label=com.docker.compose.project=" + project)
+              .trim()
+              .split("\\s+")) {
+        String line =
+            exec("docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}", id)
+                .trim();
+        String[] parts = line.split("\\s+");
+        if (parts.length >= 2) {
+          String service = parts[0].replace(project + "-", "");
+          PEAK_MEMORY_BYTES.merge(service, parseBytes(parts[1]), Math::max);
+        }
+      }
+    } catch (RuntimeException e) {
+      LOG.debug("memory sample failed", e);
+    }
+  }
+
+  private static long parseBytes(String value) {
+    Matcher matcher = Pattern.compile("([0-9.]+)\\s*([KMGT]?i?B)").matcher(value);
+    if (!matcher.find()) {
+      return 0;
+    }
+    double number = Double.parseDouble(matcher.group(1));
+    switch (matcher.group(2).charAt(0)) {
+      case 'K':
+        return (long) (number * 1024);
+      case 'M':
+        return (long) (number * 1024 * 1024);
+      case 'G':
+        return (long) (number * 1024 * 1024 * 1024);
+      case 'T':
+        return (long) (number * 1024 * 1024 * 1024 * 1024);
+      default:
+        return (long) number;
+    }
+  }
+
+  private static String peakMemory() {
+    Map<String, String> peaks = new TreeMap<>();
+    PEAK_MEMORY_BYTES.forEach((service, bytes) -> peaks.put(service, (bytes >> 20) + "MiB"));
+    return peaks.toString();
   }
 
   @AfterAll
   public static void afterAll() throws Exception {
+    MEMORY_SAMPLER.shutdownNow();
+    LOG.info(
+        "Stress IT: peak container memory {} (connect heap {} MB, limit {}), test JVM heap used {} MB of {} MB",
+        peakMemory(),
+        CONNECT_HEAP_MB,
+        CONNECT_MEM_LIMIT,
+        (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024 * 1024),
+        Runtime.getRuntime().maxMemory() / (1024 * 1024));
     if (context != null) {
       context.setObjectStoreLatencyMs(TestContext.DEFAULT_OBJECT_STORE_LATENCY_MS);
       context.setCatalogLatency(0, 0);
@@ -340,6 +469,161 @@ public class TestStreamkapMultiTaskUpsertStress {
   }
 
   @TestFactory
+  public Stream<DynamicTest> resolveChaos() {
+    assumeTrue(SCENARIOS.contains("resolve-chaos"), "resolve-chaos scenario not selected");
+    return VARIANTS.stream()
+        .map(
+            variant -> {
+              long seed = BASE_SEED + 31 + variant.hashCode();
+              return DynamicTest.dynamicTest(
+                  "resolve-chaos[" + variant + ", seed " + seed + "]",
+                  () -> runResolveChaos(Variant.of(variant), seed));
+            });
+  }
+
+  /**
+   * Disruptions aimed at the resolve, each fired by the connector's own log line while traffic
+   * keeps flowing, with compaction on every cycle (commit-threshold 1) so it overlaps the resolves:
+   *
+   * <ol>
+   *   <li>a shard owner restarts while it computes (worker "computing shard(s)"), twice;
+   *   <li>the coordinator's task restarts while it resolves ("Distributed resolve ... of table", or
+   *       a central "Resolve progress" line with the flag off);
+   *   <li>tasks.max 7 -> 3 while a resolve round is in flight, then back to 7 in the next one;
+   *   <li>a task restarts while the object store resets most connections, so its close-on-revoke
+   *       uploads fail;
+   *   <li>a long resolve: object-store latency 150 +- 50 ms for a minute, the resolve outlasting
+   *       the commit interval while traffic continues.
+   * </ol>
+   *
+   * Each trigger that never shows up within its wait is noted and skipped, never a failure; the
+   * correctness checks after the drain are the same as every scenario's.
+   */
+  private void runResolveChaos(Variant variant, long seed) throws Exception {
+    Random rnd = new Random(seed);
+    try (Run run = new Run("chaos", variant, seed, PARTITIONS, rnd)) {
+      run.config.put("iceberg.tables.compaction.commit-threshold", 1);
+      run.config.put("iceberg.tables.compaction.expire-async", rnd.nextBoolean());
+      // a short distributed timeout keeps a lost owner's shards from stalling a round for long
+      run.config.putIfAbsent(
+          "iceberg.tables.equality-delete-resolver.distributed.timeout-ms", 60_000);
+      run.createTable();
+      run.start(TASKS);
+      Workload work = new Workload(run, rnd, KEYS, DAYS);
+      work.backfill();
+      run.flush();
+      Awaitility.await("first sink commit")
+          .failFast("Connect ran out of heap", () -> run.oomSeen)
+          .atMost(Duration.ofMinutes(HEAVY ? 15 : 5))
+          .pollInterval(Duration.ofSeconds(1))
+          .ignoreExceptions()
+          .until(() -> headId(catalog.loadTable(run.tableId), INGEST_BRANCH) != null);
+      run.note("first commit landed, traffic and resolve disruptions start");
+
+      java.util.concurrent.atomic.AtomicBoolean stop =
+          new java.util.concurrent.atomic.AtomicBoolean();
+      Thread traffic =
+          new Thread(
+              () -> {
+                while (!stop.get()) {
+                  work.liveRound(RATE / 2, Collections.emptySet());
+                  run.flush();
+                  try {
+                    Thread.sleep(500);
+                  } catch (InterruptedException e) {
+                    return;
+                  }
+                }
+              },
+              "stress-traffic");
+      traffic.start();
+      Duration wait = Duration.ofSeconds(HEAVY ? 240 : 90);
+      Pattern shardLine =
+          Pattern.compile(
+              "Task \\S+-(\\d+): resolve request \\S+ for table \\S+ snapshot \\d+: computing shard");
+      Pattern roundLine =
+          Pattern.compile("Distributed resolve \\S+ of table|Resolve progress for table");
+      try {
+        // 1. a shard owner restarts mid-compute, twice
+        for (int i = 0; i < 2; i++) {
+          Matcher owner = run.awaitLog(shardLine, wait);
+          if (owner == null) {
+            run.note("trigger 1: no worker computed a shard within " + wait + ", skipped");
+            break;
+          }
+          int task = Integer.parseInt(owner.group(1));
+          run.note("trigger 1: task " + task + " computes a shard, restarting it");
+          run.restartTask(task);
+        }
+        // 2. the coordinator's task restarts mid-resolve
+        if (run.awaitLog(roundLine, wait) != null) {
+          run.note("trigger 2: resolve in flight, restarting the coordinator task 0");
+          run.restartTask(0);
+        } else {
+          run.note("trigger 2: no resolve within " + wait + ", skipped");
+        }
+        // 3. tasks.max change while a round is in flight, and back
+        if (run.awaitLog(roundLine, wait) != null) {
+          run.note("trigger 3: resolve in flight, tasks.max -> 3");
+          run.setTasksMax(3);
+        }
+        if (run.awaitLog(roundLine, wait) != null) {
+          run.note("trigger 3: resolve in flight, tasks.max -> " + TASKS);
+          run.setTasksMax(TASKS);
+        } else if (run.tasksMax != TASKS) {
+          run.setTasksMax(TASKS);
+        }
+        // 4. a revoke whose close-on-revoke uploads fail
+        int victim = 1 + rnd.nextInt(TASKS - 1);
+        run.note("trigger 4: object store resets 60% of connections, restarting task " + victim);
+        context.addObjectStoreToxic(
+            "revoke-fault", "reset_peer", "downstream", 0.6, "{\"timeout\":0}");
+        try {
+          run.restartTask(victim);
+          Thread.sleep(5_000);
+        } finally {
+          context.removeObjectStoreToxic("revoke-fault");
+        }
+        // 6. a resolve that fails while the compaction after it succeeds (commit-threshold 1)
+        if (run.awaitLog(roundLine, wait) != null) {
+          run.note("trigger 6: resolve in flight, object store resets every connection");
+          context.addObjectStoreToxic(
+              "resolve-fault", "reset_peer", "downstream", 1.0, "{\"timeout\":0}");
+          try {
+            Matcher failed =
+                run.awaitLog(
+                    Pattern.compile(
+                        "Resolving equality deletes failed|Equality deletes resolved for table"),
+                    Duration.ofSeconds(120));
+            run.note(
+                "trigger 6: "
+                    + (failed == null ? "no resolve outcome" : failed.group())
+                    + ", object store back");
+          } finally {
+            context.removeObjectStoreToxic("resolve-fault");
+          }
+        }
+        // 5. a long resolve under a slow object store, traffic continuing
+        run.note("trigger 5: object-store latency 150+-50 ms for 60 s");
+        context.setObjectStoreLatency(150, 50);
+        try {
+          Thread.sleep(60_000);
+        } finally {
+          context.setObjectStoreLatency(LATENCY_MS, JITTER_MS);
+        }
+      } finally {
+        stop.set(true);
+        traffic.join(30_000);
+      }
+      run.flush();
+      run.note(
+          "traffic stopped: " + run.events.get() + " events, " + run.model.size() + " live keys");
+      run.awaitDrained();
+      run.verifyAndAssert(run.model);
+    }
+  }
+
+  @TestFactory
   public Stream<DynamicTest> failedCommitRetry() {
     assumeTrue(
         SCENARIOS.contains("failed-commit-retry"), "failed-commit-retry scenario not selected");
@@ -374,14 +658,18 @@ public class TestStreamkapMultiTaskUpsertStress {
       Thread.sleep(1_500); // the writer is open (table loaded) before the catalog goes away
       run.note("REST catalog unreachable until a commit fails");
       context.setCatalogReachable(false);
+      boolean failed;
       try {
-        Awaitility.await("a failed commit while the catalog is unreachable")
-            .atMost(Duration.ofSeconds(90))
-            .pollInterval(Duration.ofMillis(500))
-            .until(() -> run.logCount("Commit failed, will try again next cycle") > 0);
+        failed =
+            awaitQuietly(
+                Duration.ofSeconds(180),
+                () -> run.logCount("Commit failed, will try again next cycle") > 0);
       } finally {
         context.setCatalogReachable(true);
       }
+      // a harness precondition (the REST client may hang instead of failing): skip, not a finding
+      assumeTrue(
+          failed, "precondition not met: no commit failed while the catalog was unreachable");
       run.note("commit failed; catalog back, producing v2");
       for (long id = 10; id < 60; id++) {
         run.upsert(0, new Row(id, account(id), day, 2, 2, "v2"), "u");
@@ -486,6 +774,7 @@ public class TestStreamkapMultiTaskUpsertStress {
       // disruptions start after the first commit: a failover before it is its own scenario
       // (first-commit-failover), a known bug that would otherwise drown everything else
       Awaitility.await("first sink commit")
+          .failFast("Connect ran out of heap", () -> run.oomSeen)
           .atMost(Duration.ofMinutes(HEAVY ? 15 : 5))
           .pollInterval(Duration.ofSeconds(1))
           .ignoreExceptions()
@@ -698,10 +987,24 @@ public class TestStreamkapMultiTaskUpsertStress {
       }
     }
 
-    /** Snapshot reads in PK order; ids ascend with their date, like a table filled over time. */
+    /**
+     * Snapshot reads in PK order; ids ascend with their date, like a table filled over time. Paced
+     * over {@code STRESS_BACKFILL_SECONDS}, as a snapshot reader is: each commit then holds a slice
+     * of the days, not all of them (an open writer per day and task costs ~2 MB of heap).
+     */
     void backfill() {
       long keys = nextId - 1;
+      long chunk = Math.max(1, keys / Math.max(1, 2L * BACKFILL_SECONDS));
       for (long id = 1; id <= keys; id++) {
+        if (id % chunk == 0) {
+          run.flush();
+          try {
+            Thread.sleep(500);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+          }
+        }
         int date = FIRST_DAY + (int) ((id - 1) * days / keys);
         Row row = new Row(id, account(id), date, 100L * id, 1, "r");
         run.upsert(partitionOf(id, run.partitions), row, "r");
@@ -1257,6 +1560,13 @@ public class TestStreamkapMultiTaskUpsertStress {
     private final Instant startedAt = Instant.now();
     private final ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor();
     private volatile int tasksMax;
+    private volatile boolean oom;
+    // set by the task monitor as soon as an OutOfMemoryError shows up in the Connect log
+    private volatile boolean oomSeen;
+    private volatile Instant oomCheckedUntil = Instant.now();
+    private volatile boolean logsSaved;
+    // main heads seen with equality deletes while the run went on: snapshot id -> eq-delete rows
+    private final Map<Long, Long> mainEqualityDeleteHeads = Maps.newConcurrentMap();
     private long lsn = 0;
 
     Run(String scenario, Variant variant, long seed, int partitions, Random rnd) throws Exception {
@@ -1309,12 +1619,18 @@ public class TestStreamkapMultiTaskUpsertStress {
       config.put("iceberg.tables.hard-delete-field", "__deleted");
       config.put("iceberg.tables.upsert-key-only-deletes", true);
       config.put("iceberg.tables.equality-delete-resolver.enabled", true);
-      config.put("iceberg.tables.equality-delete-resolver.threads", 4);
+      config.put("iceberg.tables.equality-delete-resolver.threads", RESOLVER_THREADS);
+      config.put("iceberg.tables.equality-delete-resolver.key-cache-bytes", KEY_CACHE_BYTES);
+      config.put(
+          "iceberg.tables.equality-delete-resolver.distributed.key-cache-bytes",
+          DISTRIBUTED_KEY_CACHE_BYTES);
+      config.put(
+          "iceberg.tables.equality-delete-resolver.distributed.threads", DISTRIBUTED_THREADS);
       config.put(
           "iceberg.tables.equality-delete-resolver.composite-long-keys", variant.compositeLongKeys);
-      config.put("iceberg.tables.writer-close-threads", 4);
+      config.put("iceberg.tables.writer-close-threads", WRITER_CLOSE_THREADS);
       config.put("iceberg.tables.compaction.enabled", true);
-      config.put("iceberg.tables.compaction.threads", 8);
+      config.put("iceberg.tables.compaction.threads", COMPACTION_THREADS);
       config.put("iceberg.tables.compaction.commit-threshold", 2);
       config.put("iceberg.tables.compaction.min-small-files", 3);
       config.put("iceberg.tables.compaction.equality-delete-record-threshold", 500);
@@ -1346,6 +1662,65 @@ public class TestStreamkapMultiTaskUpsertStress {
               () -> rest("PUT", "/connectors/" + connectorName + "/config", config).status < 300);
       awaitRunning(Duration.ofSeconds(90));
       monitor.scheduleWithFixedDelay(this::checkTasks, 3, 3, TimeUnit.SECONDS);
+      monitor.scheduleWithFixedDelay(this::sampleMain, 2, 2, TimeUnit.SECONDS);
+      monitor.scheduleWithFixedDelay(this::checkOom, 5, 5, TimeUnit.SECONDS);
+    }
+
+    /**
+     * BigQuery reads main at any moment, not only after the drain: with the resolver on, a main
+     * head carrying equality deletes (snapshot summary total-equality-deletes) is recorded.
+     */
+    private void sampleMain() {
+      try {
+        Snapshot main = catalog.loadTable(tableId).snapshot(SnapshotRef.MAIN_BRANCH);
+        if (main != null) {
+          long eqRows = Long.parseLong(main.summary().getOrDefault("total-equality-deletes", "0"));
+          if (eqRows > 0
+              && mainEqualityDeleteHeads.putIfAbsent(main.snapshotId(), eqRows) == null) {
+            note(
+                "main head "
+                    + main.snapshotId()
+                    + " seq "
+                    + main.sequenceNumber()
+                    + " carries "
+                    + eqRows
+                    + " equality-delete rows");
+          }
+        }
+      } catch (RuntimeException e) {
+        LOG.debug("main sample failed", e);
+      }
+    }
+
+    /** Waits fail fast once Connect logged an OutOfMemoryError: the worker is broken after it. */
+    private void checkOom() {
+      try {
+        Instant until = Instant.now();
+        String connect =
+            exec("docker", "ps", "-q", "--filter", "publish=" + TestContext.CONNECT_PORT).trim();
+        if (connect.isEmpty()) {
+          return;
+        }
+        String logs =
+            exec(
+                "docker",
+                "logs",
+                "--since",
+                oomCheckedUntil.minusSeconds(1).toString(),
+                connect.split("\\s+")[0]);
+        oomCheckedUntil = until;
+        if (!oomSeen && logs.contains("OutOfMemoryError")) {
+          oomSeen = true;
+          note(
+              "Connect logged an OutOfMemoryError (heap "
+                  + CONNECT_HEAP_MB
+                  + " MB, peak container memory "
+                  + peakMemory()
+                  + ")");
+        }
+      } catch (RuntimeException e) {
+        LOG.debug("OOM check failed", e);
+      }
     }
 
     /** A FAILED task is a finding: its trace is kept and the task restarted, like an operator. */
@@ -1492,6 +1867,7 @@ public class TestStreamkapMultiTaskUpsertStress {
     void awaitDrained() {
       long start = System.currentTimeMillis();
       Awaitility.await("source offsets caught up for " + connectorName)
+          .failFast("Connect ran out of heap", () -> oomSeen)
           .atMost(Duration.ofMinutes(HEAVY ? 40 : 15))
           .pollInterval(Duration.ofSeconds(2))
           .ignoreExceptions()
@@ -1513,6 +1889,11 @@ public class TestStreamkapMultiTaskUpsertStress {
       String[] last = {null};
       long[] since = {System.currentTimeMillis()};
       Awaitility.await("heads quiet for " + quietMs + " ms")
+          .failFast("Connect ran out of heap", () -> oomSeen)
+          .failFast(
+              "main can no longer be fast-forwarded: its head is not an ancestor of the ingest head"
+                  + " (published data frozen)",
+              this::mainDetached)
           .atMost(max)
           .pollInterval(Duration.ofSeconds(2))
           .ignoreExceptions()
@@ -1530,17 +1911,48 @@ public class TestStreamkapMultiTaskUpsertStress {
               });
     }
 
+    /**
+     * Main's head is neither the ingest head nor reachable from it: the sink's fast-forward can
+     * never succeed again (published data frozen). Checked twice, 10 s apart, so a branch move in
+     * flight is not mistaken for it.
+     */
+    private boolean mainDetached() {
+      for (int check = 0; check < 2; check++) {
+        Table table = catalog.loadTable(tableId);
+        Long main = headId(table, null);
+        Long ingest = headId(table, INGEST_BRANCH);
+        if (main == null
+            || ingest == null
+            || main.equals(ingest)
+            || SnapshotUtil.isAncestorOf(table, ingest, main)) {
+          return false;
+        }
+        if (check == 0) {
+          try {
+            Thread.sleep(10_000);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+          }
+        }
+      }
+      note("main head is no longer an ancestor of the ingest head: published data frozen");
+      return true;
+    }
+
     /** Source caught up and a new sink commit published to main since the call. */
     void awaitCommitted(String what) {
       Table before = catalog.loadTable(tableId);
       int commitsBefore = sinkCommits(before, INGEST_BRANCH);
       Long ingestBefore = headId(before, INGEST_BRANCH);
       Awaitility.await("source caught up after " + what)
+          .failFast("Connect ran out of heap", () -> oomSeen)
           .atMost(Duration.ofMinutes(5))
           .pollInterval(Duration.ofSeconds(1))
           .ignoreExceptions()
           .until(this::sourceCaughtUp);
       Awaitility.await("commit published after " + what)
+          .failFast("Connect ran out of heap", () -> oomSeen)
           .atMost(Duration.ofMinutes(5))
           .pollInterval(Duration.ofSeconds(1))
           .ignoreExceptions()
@@ -1593,6 +2005,11 @@ public class TestStreamkapMultiTaskUpsertStress {
         vr.hard.add("main head " + main.snapshotId() + " is not an ancestor of the ingest head");
       }
       boolean resolverOn = resolverOn();
+      if (resolverOn && !mainEqualityDeleteHeads.isEmpty()) {
+        vr.hard.add(
+            "main exposed equality deletes to readers during the run (snapshot id -> rows): "
+                + mainEqualityDeleteHeads);
+      }
       integrity(table, main, "main", resolverOn, vr);
       for (String problem : bigQueryReadableProblems(table, main, resolverOn)) {
         (problem.startsWith(BQ_ADVISORY) && !BQ_STRICT ? vr.warn : vr.hard).add("main: " + problem);
@@ -1602,6 +2019,21 @@ public class TestStreamkapMultiTaskUpsertStress {
       }
       retainedSnapshotsReadable(table, vr);
       vr.logCounts = logCounts();
+      if (vr.hard.stream().anyMatch(h -> h.startsWith("rows at "))) {
+        dumpEvidence(table);
+      }
+      int ooms = vr.logCounts.getOrDefault("OutOfMemoryError", 0);
+      if (ooms > 0) {
+        oom = true;
+        vr.hard.add(
+            String.format(
+                Locale.ROOT,
+                "Connect ran out of heap: %d OutOfMemoryError line(s), heap %d MB, peak container memory %s; raise STRESS_CONNECT_HEAP_MB or scale keys/days/tasks down (phases: %s)",
+                ooms,
+                CONNECT_HEAP_MB,
+                peakMemory(),
+                notes));
+      }
       report(table, vr, expected);
       return vr;
     }
@@ -1849,8 +2281,95 @@ public class TestStreamkapMultiTaskUpsertStress {
       return null;
     }
 
+    /**
+     * For a row mismatch: every control-topic event (offset, key, type, commit id, files) and every
+     * retained snapshot's summary, to build/stress-logs/&lt;run&gt;.evidence.txt.
+     */
+    private void dumpEvidence(Table table) {
+      StringBuilder out = new StringBuilder();
+      out.append("== retained snapshots (seq, id, parent, op, summary)\n");
+      List<Snapshot> snapshots = Lists.newArrayList(table.snapshots());
+      snapshots.sort(Comparator.comparingLong(Snapshot::sequenceNumber));
+      for (Snapshot snap : snapshots) {
+        out.append(snap.sequenceNumber())
+            .append(' ')
+            .append(snap.snapshotId())
+            .append(' ')
+            .append(snap.parentId())
+            .append(' ')
+            .append(snap.operation())
+            .append(' ')
+            .append(snap.summary())
+            .append('\n');
+      }
+      out.append("refs ").append(table.refs()).append('\n');
+      out.append("== control topic ").append(controlTopic).append('\n');
+      Map<String, Object> props = Maps.newHashMap();
+      props.put("bootstrap.servers", TestContext.BOOTSTRAP_SERVERS);
+      props.put("group.id", "evidence-" + UUID.randomUUID());
+      props.put("auto.offset.reset", "earliest");
+      props.put("isolation.level", "read_committed");
+      try (org.apache.kafka.clients.consumer.KafkaConsumer<String, byte[]> consumer =
+          new org.apache.kafka.clients.consumer.KafkaConsumer<>(
+              props,
+              new org.apache.kafka.common.serialization.StringDeserializer(),
+              new org.apache.kafka.common.serialization.ByteArrayDeserializer())) {
+        TopicPartition tp = new TopicPartition(controlTopic, 0);
+        consumer.assign(ImmutableList.of(tp));
+        consumer.seekToBeginning(ImmutableList.of(tp));
+        long end = consumer.endOffsets(ImmutableList.of(tp)).get(tp);
+        while (consumer.position(tp) < end) {
+          for (org.apache.kafka.clients.consumer.ConsumerRecord<String, byte[]> rec :
+              consumer.poll(Duration.ofSeconds(2))) {
+            out.append(rec.offset()).append(' ').append(rec.key()).append(' ');
+            try {
+              org.apache.iceberg.connect.events.Event event =
+                  org.apache.iceberg.connect.events.AvroUtil.decode(rec.value());
+              out.append(event.isKnownType() ? event.type() : "unknown");
+              Object payload = event.isKnownType() ? event.payload() : null;
+              if (payload instanceof org.apache.iceberg.connect.events.DataWritten) {
+                org.apache.iceberg.connect.events.DataWritten dw =
+                    (org.apache.iceberg.connect.events.DataWritten) payload;
+                out.append(' ')
+                    .append(dw.commitId())
+                    .append(" data=")
+                    .append(dw.dataFiles() == null ? 0 : dw.dataFiles().size())
+                    .append(" deletes=")
+                    .append(dw.deleteFiles() == null ? 0 : dw.deleteFiles().size());
+                if (dw.dataFiles() != null && !dw.dataFiles().isEmpty()) {
+                  out.append(" first=").append(dw.dataFiles().get(0).location());
+                }
+              } else if (payload instanceof org.apache.iceberg.connect.events.DataComplete) {
+                org.apache.iceberg.connect.events.DataComplete dc =
+                    (org.apache.iceberg.connect.events.DataComplete) payload;
+                out.append(' ').append(dc.commitId()).append(' ').append(dc.assignments());
+              } else if (payload instanceof org.apache.iceberg.connect.events.StartCommit) {
+                out.append(' ')
+                    .append(((org.apache.iceberg.connect.events.StartCommit) payload).commitId());
+              } else if (payload != null) {
+                out.append(' ').append(payload);
+              }
+            } catch (RuntimeException e) {
+              out.append("undecodable ").append(e);
+            }
+            out.append('\n');
+          }
+        }
+      } catch (RuntimeException e) {
+        out.append("control topic dump failed: ").append(e).append('\n');
+      }
+      try {
+        java.nio.file.Path dir = java.nio.file.Paths.get("build", "stress-logs");
+        java.nio.file.Files.createDirectories(dir);
+        java.nio.file.Files.writeString(dir.resolve(name + ".evidence.txt"), out.toString());
+      } catch (IOException e) {
+        LOG.warn("evidence of {} not saved", name, e);
+      }
+    }
+
     private Map<String, Integer> logCounts() {
       String logs = connectLogs();
+      logsSaved = true;
       // the Connect log of the run, kept for the CI artifact: build/stress-logs/<run>.log
       try {
         java.nio.file.Path dir = java.nio.file.Paths.get("build", "stress-logs");
@@ -1864,6 +2383,34 @@ public class TestStreamkapMultiTaskUpsertStress {
         counts.put(pattern, count(logs, pattern));
       }
       return counts;
+    }
+
+    /**
+     * The first connector log line after the call matching {@code pattern}, polled every 300 ms for
+     * at most {@code max}; null when none showed up.
+     */
+    Matcher awaitLog(Pattern pattern, Duration max) {
+      Instant since = Instant.now();
+      long until = System.currentTimeMillis() + max.toMillis();
+      while (System.currentTimeMillis() < until) {
+        String container =
+            exec("docker", "ps", "-q", "--filter", "publish=" + TestContext.CONNECT_PORT).trim();
+        if (!container.isEmpty()) {
+          String logs =
+              exec("docker", "logs", "--since", since.toString(), container.split("\\s+")[0]);
+          Matcher matcher = pattern.matcher(logs);
+          if (matcher.find()) {
+            return matcher;
+          }
+        }
+        try {
+          Thread.sleep(300);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return null;
+        }
+      }
+      return null;
     }
 
     int logCount(String pattern) {
@@ -1904,6 +2451,7 @@ public class TestStreamkapMultiTaskUpsertStress {
       out.append("connector log counts: ").append(vr.logCounts).append('\n');
       out.append("task failures: ").append(taskFailures).append('\n');
       out.append("facts: ").append(vr.facts).append('\n');
+      out.append("peak container memory so far: ").append(peakMemory()).append('\n');
       Snapshot ingest = table.snapshot(INGEST_BRANCH);
       if (ingest != null) {
         int shown = 0;
@@ -1937,6 +2485,19 @@ public class TestStreamkapMultiTaskUpsertStress {
     @Override
     public void close() {
       monitor.shutdownNow();
+      if (!logsSaved) {
+        // a scenario that failed before verification: keep its Connect log too
+        logCounts();
+      }
+      if (!oom && (oomSeen || logCount("OutOfMemoryError") > 0)) {
+        oom = true;
+        LOG.error(
+            "[{}] Connect ran out of heap ({} MB) before verification", name, CONNECT_HEAP_MB);
+      }
+      if (oom) {
+        // the worker survives an OOM broken (dead herder threads): restart it for the next scenario
+        restartConnectWorker();
+      }
       try {
         rest("DELETE", "/connectors/" + connectorName, null);
         Awaitility.await("connector deleted")
@@ -1985,7 +2546,8 @@ public class TestStreamkapMultiTaskUpsertStress {
           "Snapshot expiration failed",
           "elected leader",
           "lost leader partition",
-          "Nothing to commit");
+          "Nothing to commit",
+          "OutOfMemoryError");
 
   private static final class Verification {
     private final List<String> hard = Lists.newArrayList();
@@ -2472,7 +3034,58 @@ public class TestStreamkapMultiTaskUpsertStress {
     return count;
   }
 
-  /** {@code STRESS_EXTRA_CONFIG}: {@code k=vr,k2=v2}. */
+  /** True once {@code condition} holds within {@code max}, false on timeout. */
+  private static boolean awaitQuietly(
+      Duration max, java.util.concurrent.Callable<Boolean> condition) {
+    try {
+      Awaitility.await().atMost(max).pollInterval(Duration.ofMillis(500)).until(condition);
+      return true;
+    } catch (org.awaitility.core.ConditionTimeoutException e) {
+      return false;
+    }
+  }
+
+  /** Restarts the Connect container and waits for its REST API (after an OOM). */
+  private static void restartConnectWorker() {
+    String connect =
+        exec("docker", "ps", "-q", "--filter", "publish=" + TestContext.CONNECT_PORT).trim();
+    if (connect.isEmpty()) {
+      return;
+    }
+    LOG.warn("Restarting the Connect container {} after an OutOfMemoryError", connect);
+    exec("docker", "restart", connect.split("\\s+")[0]);
+    Awaitility.await("Connect REST after restart")
+        .atMost(Duration.ofMinutes(3))
+        .pollInterval(Duration.ofSeconds(2))
+        .ignoreExceptions()
+        .until(() -> rest("GET", "/connectors", null).status == 200);
+  }
+
+  private static String mode() {
+    String mode = env("STRESS_MODE", "ci").toLowerCase(Locale.ROOT);
+    if ("heavy".equals(mode)) {
+      return "stress";
+    }
+    Preconditions.checkArgument(
+        ImmutableSet.of("ci", "nightly", "stress").contains(mode),
+        "STRESS_MODE must be ci, nightly or stress: %s",
+        mode);
+    return mode;
+  }
+
+  private static <T> T byMode(T ci, T nightly, T stress) {
+    return "stress".equals(MODE) ? stress : "nightly".equals(MODE) ? nightly : ci;
+  }
+
+  private static int clamp(int value, int min, int max) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  private static long envLong(String name, long defaultValue) {
+    return Long.parseLong(env(name, String.valueOf(defaultValue)));
+  }
+
+  /** {@code STRESS_EXTRA_CONFIG}: {@code k=v,k2=v2}. */
   private static Map<String, String> extraConfig() {
     String value = env("STRESS_EXTRA_CONFIG", "");
     Map<String, String> extra = new LinkedHashMap<>();

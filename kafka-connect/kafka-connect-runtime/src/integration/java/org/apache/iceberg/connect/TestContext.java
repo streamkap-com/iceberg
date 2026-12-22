@@ -126,8 +126,9 @@ public class TestContext {
       return Integer.parseInt(value);
     }
     for (int attempt = 0; attempt < 50; attempt++) {
-      // below the ephemeral range (49152+), which Docker may hand out meanwhile
-      int offset = 100 * ThreadLocalRandom.current().nextInt(10, 190);
+      // every port below 32768: Linux (the Docker VM) hands out 32768+ as ephemeral ports and
+      // macOS 49152+, so a published port there can be taken between this check and compose up
+      int offset = 100 * ThreadLocalRandom.current().nextInt(10, 37);
       if (free(8083 + offset)
           && free(8181 + offset)
           && free(9000 + offset)
