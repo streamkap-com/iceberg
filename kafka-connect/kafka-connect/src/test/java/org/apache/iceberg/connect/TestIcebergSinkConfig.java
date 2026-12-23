@@ -21,11 +21,17 @@ package org.apache.iceberg.connect;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.config.provider.FileConfigProvider;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 public class TestIcebergSinkConfig {
 
@@ -317,5 +323,30 @@ public class TestIcebergSinkConfig {
     assertThat(config.tableConfig("db.a").partitionByExplicit()).isTrue();
     assertThat(config.tableConfig("db.b").partitionBy()).containsExactly("day(ts)");
     assertThat(config.tableConfig("db.b").partitionByExplicit()).isFalse();
+  }
+
+  @Test
+  public void testResolveWorkerProps(@TempDir Path dir) throws IOException {
+    Path secrets = dir.resolve("secrets.properties");
+    Files.write(secrets, "password=resolved".getBytes(StandardCharsets.UTF_8));
+    Map<String, String> workerProps =
+        ImmutableMap.<String, String>builder()
+            .put("bootstrap.servers", "localhost:9092")
+            .put("sasl.jaas.config", "login password=\"${file:" + secrets + ":password}\";")
+            .put("config.providers", "file, other")
+            .put("config.providers.file.class", FileConfigProvider.class.getName())
+            // not referenced, so it must not be loaded
+            .put("config.providers.other.class", "example.MissingProvider")
+            .put("config.providers.other.param.key", "value")
+            .build();
+
+    assertThat(IcebergSinkConfig.resolveWorkerProps(workerProps))
+        .isEqualTo(
+            ImmutableMap.of(
+                "bootstrap.servers",
+                "localhost:9092",
+                "sasl.jaas.config",
+                "login password=\"resolved\";"));
+    assertThat(IcebergSinkConfig.resolveWorkerProps(ImmutableMap.of())).isEmpty();
   }
 }
